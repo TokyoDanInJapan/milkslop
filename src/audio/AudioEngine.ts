@@ -20,6 +20,8 @@ export class AudioEngine {
   /** User-facing sensitivity gain applied before analysis (see {@link sensitivity}). */
   private gain: GainNode;
   private source: AudioNode | null = null;
+  private generation = 0;
+  private releaseFile: (() => void) | null = null;
 
   /** Time-domain waveform, [-1..1], per channel. Length WAVE_SAMPLES. */
   readonly waveform: [Float32Array, Float32Array];
@@ -61,6 +63,9 @@ export class AudioEngine {
 
   /** Route a media element through the analyser graph (and keep it audible). */
   connectMediaElement(el: HTMLMediaElement): void {
+    ++this.generation;
+    this.releaseFile?.();
+    this.releaseFile = null;
     this.disconnect();
     this.source = this.ctx.createMediaElementSource(el);
     this.source.connect(this.gain);
@@ -82,13 +87,37 @@ export class AudioEngine {
   /** Play an audio File (drag-dropped or picked) and analyse it. */
   async connectAudioFile(file: File): Promise<HTMLAudioElement> {
     const el = new Audio();
-    el.src = URL.createObjectURL(file);
+    const url = URL.createObjectURL(file);
+    el.src = url;
     el.loop = true;
     el.crossOrigin = "anonymous";
-    this.connectMediaElement(el);
-    await this.resume();
-    await el.play();
-    return el;
+    let released = false;
+    const release = () => {
+      // A superseded play() may complete after its initial pause.
+      el.pause();
+      if (released) return;
+      released = true;
+      URL.revokeObjectURL(url);
+    };
+    const generation = this.generation + 1;
+    try {
+      this.connectMediaElement(el);
+      this.releaseFile = release;
+      await this.resume();
+      if (generation !== this.generation)
+        throw new Error("Audio playback superseded");
+      await el.play();
+      if (generation !== this.generation)
+        throw new Error("Audio playback superseded");
+      return el;
+    } catch (err) {
+      release();
+      if (generation === this.generation) {
+        this.releaseFile = null;
+        this.disconnect();
+      }
+      throw err;
+    }
   }
 
   /** Detach the current source node, if any (safe to call when none). */

@@ -32,17 +32,22 @@ export interface TranspileResult {
  */
 export function transpile(src: string): TranspileResult {
   const cleaned = src.replace(/\r/g, "");
-  const idx = cleaned.indexOf("shader_body");
+  // Locate structure on a copy with comments blanked out, so `shader_body` or
+  // a brace inside a comment is not mistaken for code. Offsets are unchanged,
+  // so the text itself is still sliced from `cleaned`.
+  const code = maskComments(cleaned);
+  const idx = code.search(/\bshader_body\b/);
   let preambleSrc = "";
   let bodySrc = "";
   let hasBody = false;
 
   if (idx >= 0) {
     preambleSrc = cleaned.slice(0, idx);
-    const rest = cleaned.slice(idx + "shader_body".length);
-    const open = rest.indexOf("{");
+    const start = idx + "shader_body".length;
+    const open = code.indexOf("{", start);
     if (open >= 0) {
-      bodySrc = extractBraceBlock(rest.slice(open));
+      const [from, to] = braceBlockRange(code, open);
+      bodySrc = cleaned.slice(from, to);
       hasBody = true;
     }
   } else {
@@ -123,8 +128,8 @@ export function transpile(src: string): TranspileResult {
   if (globalInits.length > 0) body = globalInits.join("\n") + "\n" + body;
 
   return {
-    preamble: translatedPreamble,
-    body,
+    preamble: usePackedSamplingHelpers(translatedPreamble),
+    body: usePackedSamplingHelpers(body),
     samplers,
     samplers3D,
     hasBody,
@@ -175,21 +180,78 @@ function collectVecNames(src: string, vecType: string): Set<string> {
   return names;
 }
 
-/** Take the text inside the first balanced `{...}`, excluding the outer braces. */
-function extractBraceBlock(s: string): string {
+/**
+ * Point the `textureLod(` / `texture(` calls produced from `tex2Dlod` /
+ * `tex2Dbias` at the prologue helpers `_tex2Dlod` / `_tex2Dbias`.
+ *
+ * @remarks
+ * HLSL passes the coordinates and the lod/bias packed in one float4 (`t.xy`,
+ * `t.w`). The GLSL builtins take them separately, so a direct rename does not
+ * compile. The helpers accept the packed vector and unpack it, which also
+ * evaluates the argument exactly once (splitting it textually would evaluate
+ * an argument with side effects twice).
+ */
+function usePackedSamplingHelpers(s: string): string {
+  return s
+    .replace(/\btextureLod\s*\(/g, "_tex2Dlod(")
+    .replace(/\btexture\s*\(/g, "_tex2Dbias(");
+}
+
+/**
+ * Replace the contents of every `//` and `/* *\/` comment with spaces.
+ *
+ * @remarks
+ * The result has the same length and line structure as the input, so an offset
+ * found in it is valid in the original. Used to find structure (keywords,
+ * braces) without being fooled by commented-out code.
+ *
+ * @param s - Shader source.
+ * @returns The source with comment text blanked.
+ */
+export function maskComments(s: string): string {
+  let out = "";
+  let i = 0;
+  while (i < s.length) {
+    const two = s.startsWith("//", i);
+    const block = s.startsWith("/*", i);
+    if (!two && !block) {
+      out += s[i++];
+      continue;
+    }
+    let end: number;
+    if (two) {
+      end = s.indexOf("\n", i);
+      if (end < 0) end = s.length;
+    } else {
+      end = s.indexOf("*/", i + 2);
+      end = end < 0 ? s.length : end + 2;
+    }
+    // keep newlines so line numbers and line-based passes are unaffected
+    out += s.slice(i, end).replace(/[^\n]/g, " ");
+    i = end;
+  }
+  return out;
+}
+
+/**
+ * The range of text inside the balanced `{...}` opening at `open`, excluding
+ * the outer braces. An unterminated block runs to the end of the text.
+ *
+ * @param code - Source with comments masked (see {@link maskComments}).
+ * @param open - Index of the opening brace.
+ * @returns `[from, to)` offsets of the block's contents.
+ */
+function braceBlockRange(code: string, open: number): [number, number] {
   let depth = 0;
-  let start = -1;
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (c === "{") {
-      if (depth === 0) start = i + 1;
-      depth++;
-    } else if (c === "}") {
+  for (let i = open; i < code.length; i++) {
+    const c = code[i];
+    if (c === "{") depth++;
+    else if (c === "}") {
       depth--;
-      if (depth === 0) return s.slice(start, i);
+      if (depth === 0) return [open + 1, i];
     }
   }
-  return start >= 0 ? s.slice(start) : s;
+  return [open + 1, code.length];
 }
 
 /** Collect every `sampler_*` name referenced in `src` into `out`; 3D ones also into `out3D`. */
@@ -694,6 +756,11 @@ function rewriteTypesAndRenames(s: string): string {
   // kept as-is and resolved by GLSL helper functions defined in the prologue.
   // The helpers return vec3 for 2D (truncating alpha, matching HLSL's common usage)
   // and vec4 for 3D/CUBE, avoiding float3=float4 type mismatches.
+  // Renamed to the GLSL builtins' names here so the later passes treat them as
+  // vec4-returning sampling calls. HLSL packs the coordinates and the lod/bias
+  // into one float4, which GLSL's builtins do not accept, so `transpile`
+  // finally points them at prologue helpers taking the packed argument
+  // (see `usePackedSamplingHelpers`).
   s = s.replace(/\btex2Dlod\s*\(/g, "textureLod(");
   s = s.replace(/\btex2Dbias\s*\(/g, "texture(");
   // tex2D, tex3D, texCUBE → left as function names, resolved by prologue helpers

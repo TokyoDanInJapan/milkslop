@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { EelContext, Globals, evalEel, CLOSEFACT } from "../src/eel/index.ts";
+import { FRAME_LOOP_BUDGET } from "../src/eel/globals.ts";
 
 const near = (a: number, b: number, eps = 1e-9) =>
   expect(Math.abs(a - b)).toBeLessThan(eps);
@@ -230,5 +231,74 @@ describe("milkdrop-style per-frame snippet", () => {
     prog.run();
     expect(ctx.vars.get("zoom")).toBeGreaterThan(0.9);
     near(ctx.vars.get("q1"), 1.5);
+  });
+});
+
+describe("compile-time specialisation", () => {
+  it("folds constant sub-expressions to the same values", () => {
+    expect(evalEel("2 + 3 * 4")).toBe(14);
+    expect(evalEel("sin(0) + pow(2, 10) + sqr(3)")).toBe(1033);
+    expect(evalEel("-(2 ^ 3) % 5")).toBe(3);
+    expect(evalEel("(3 == 3.000001) + (1 < 2) + !0")).toBe(3);
+    expect(evalEel("x = 4; x * (1 + 1)", {})).toBe(8);
+  });
+
+  it("does not fold rand(), which must differ between runs", () => {
+    const ctx = new EelContext();
+    const prog = ctx.compile("rand(1000000)");
+    const seen = new Set([prog.run(), prog.run(), prog.run(), prog.run()]);
+    expect(seen.size).toBeGreaterThan(1);
+  });
+
+  it("keeps every operator's semantics on variables", () => {
+    const v = { a: 7, b: 2 };
+    expect(evalEel("a + b", v)).toBe(9);
+    expect(evalEel("a - b", v)).toBe(5);
+    expect(evalEel("a * b", v)).toBe(14);
+    expect(evalEel("a / b", v)).toBe(3.5);
+    expect(evalEel("a % b", v)).toBe(1);
+    expect(evalEel("a ^ b", v)).toBe(49);
+    expect(evalEel("a | b", v)).toBe(7);
+    expect(evalEel("a & b", v)).toBe(2);
+    expect(evalEel("a > b", v)).toBe(1);
+    expect(evalEel("a <= b", v)).toBe(0);
+    expect(evalEel("a != b", v)).toBe(1);
+    expect(evalEel("a += b; a", v)).toBe(9);
+    expect(evalEel("a ^= b; a", v)).toBe(49);
+    expect(evalEel("a %= b; a", v)).toBe(1);
+  });
+});
+
+describe("frame loop budget", () => {
+  it("bounds nested loops that would otherwise run for ever", () => {
+    const g = new Globals();
+    const ctx = new EelContext(g);
+    // 1,048,576² iterations without a shared budget
+    const prog = ctx.compile("n = 0; loop(1048576, loop(1048576, n += 1)); n");
+    const n = prog.run();
+    expect(n).toBeLessThanOrEqual(FRAME_LOOP_BUDGET);
+    expect(n).toBeGreaterThan(0);
+    expect(g.loopBudget).toBeLessThanOrEqual(0 + 1048576);
+  });
+
+  it("refills on beginFrame, and normal loops are unaffected", () => {
+    const g = new Globals();
+    const ctx = new EelContext(g);
+    const prog = ctx.compile("n = 0; loop(1000, n += 1); n");
+    expect(prog.run()).toBe(1000);
+    g.loopBudget = 10;
+    expect(prog.run()).toBe(10);
+    expect(prog.run()).toBe(0);
+    g.beginFrame();
+    expect(prog.run()).toBe(1000);
+  });
+
+  it("stops a runaway while() at the budget", () => {
+    const g = new Globals();
+    g.loopBudget = 50;
+    const ctx = new EelContext(g);
+    expect(ctx.compile("n = 0; while(n += 1); n").run()).toBeLessThanOrEqual(
+      51,
+    );
   });
 });

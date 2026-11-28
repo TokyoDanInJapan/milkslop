@@ -134,6 +134,9 @@ export function computeWarpUV(
  * @param p - Per-vertex displacement parameters.
  * @param frame - Frame-global warp inputs.
  * @param a - Aspect correction.
+ * @param cosR - `cos(p.rot)`, if the caller has it. When every vertex shares
+ *   one `p` (no per-pixel code) the loop computes it once instead of per vertex.
+ * @param sinR - `sin(p.rot)`, likewise.
  */
 export function computeWarpUVInto(
   out: UV,
@@ -143,6 +146,8 @@ export function computeWarpUVInto(
   p: WarpParams,
   frame: WarpFrame,
   a: Aspect,
+  cosR = Math.cos(p.rot),
+  sinR = Math.sin(p.rot),
 ): void {
   const zoom2 = Math.pow(p.zoom, Math.pow(p.zoomExp, rad * 2.0 - 1.0));
   const zoom2Inv = 1.0 / zoom2;
@@ -167,8 +172,6 @@ export function computeWarpUVInto(
   // rotation about (cx,cy)
   const u2 = u - p.cx;
   const v2 = v - p.cy;
-  const cosR = Math.cos(p.rot);
-  const sinR = Math.sin(p.rot);
   u = u2 * cosR - v2 * sinR + p.cx;
   v = u2 * sinR + v2 * cosR + p.cy;
 

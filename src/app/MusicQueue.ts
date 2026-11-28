@@ -34,6 +34,7 @@ export class MusicQueue {
   private items: File[] = [];
   private index = -1;
   private el: HTMLAudioElement | null = null;
+  private generation = 0;
 
   /** @param host - Side effects the queue drives (see {@link MusicQueueHost}). */
   constructor(private host: MusicQueueHost) {}
@@ -84,12 +85,18 @@ export class MusicQueue {
    */
   async playAt(index: number): Promise<void> {
     if (index < 0 || index >= this.items.length) return;
+    const generation = ++this.generation;
+    if (this.el) this.releaseElement(this.el);
+    this.el = null;
     this.index = index;
     const file = this.items[index]!;
     try {
       const el = await this.host.open(file);
+      if (generation !== this.generation) {
+        this.releaseElement(el);
+        return;
+      }
       el.loop = false; // advancement is driven below, not by the element
-      this.releaseElement(el);
       this.el = el;
       el.onended = () => this.advanceAfterEnd(el);
       el.onplay = () => this.host.onPlayingChange(true);
@@ -99,13 +106,16 @@ export class MusicQueue {
       this.host.onPlayingChange(!el.paused);
       this.host.onTrackChange(file.name);
     } catch (err) {
-      this.host.onError((err as Error).message);
+      if (generation !== this.generation) return;
+      this.host.onPlayingChange(false);
+      this.host.onError(err instanceof Error ? err.message : String(err));
     }
     this.host.onChange();
   }
 
   /** A single-track queue loops seamlessly; otherwise advance and wrap. */
   private advanceAfterEnd(el: HTMLAudioElement): void {
+    if (el !== this.el) return;
     if (this.items.length <= 1) {
       el.currentTime = 0;
       void el.play();
@@ -115,12 +125,11 @@ export class MusicQueue {
   }
 
   /** Detach the outgoing element's handlers and free its object URL. */
-  private releaseElement(replacement: HTMLAudioElement | null): void {
-    const old = this.el;
-    if (!old || old === replacement) return;
+  private releaseElement(old: HTMLAudioElement): void {
     old.onended = null;
     old.onplay = null;
     old.onpause = null;
+    old.pause();
     try {
       URL.revokeObjectURL(old.src);
     } catch {
@@ -138,11 +147,12 @@ export class MusicQueue {
     const wasCurrent = index === this.index;
     this.items.splice(index, 1);
     if (this.items.length === 0) {
+      ++this.generation;
       this.index = -1;
-      if (this.el) {
-        this.el.onended = null;
-        this.el.pause();
-      }
+      if (this.el) this.releaseElement(this.el);
+      this.el = null;
+      // releaseElement detaches onpause before pausing, so say so ourselves
+      this.host.onPlayingChange(false);
       this.host.onEmpty();
     } else if (wasCurrent) {
       // the removed slot now holds the following track (or wraps to the first)

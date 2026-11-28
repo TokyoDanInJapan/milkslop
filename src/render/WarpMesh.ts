@@ -8,7 +8,7 @@
  * feedback self-consistent. The composite then needs no flip.
  */
 
-import { linkProgram } from "./gl.ts";
+import { bindTexture2D, Program } from "./gl.ts";
 import {
   computeWarpUVInto,
   vertexRadAng,
@@ -19,10 +19,8 @@ import {
   type WarpParams,
 } from "./warp.ts";
 import type { VarPool } from "../eel/varpool.ts";
-import {
-  bindShaderUniforms,
-  type ShaderFrameState,
-} from "../shader/bindUniforms.ts";
+import type { ShaderFrameState } from "../shader/bindUniforms.ts";
+import type { PresetShader } from "../shader/PresetShaders.ts";
 import type { CompiledPreset } from "../preset/CompiledPreset.ts";
 import { tunables } from "../config.ts";
 
@@ -32,17 +30,6 @@ layout(location=1) in vec2 aUv;
 out vec2 vUv;
 void main() {
   vUv = aUv;
-  gl_Position = vec4(aPos, 0.0, 1.0);
-}`;
-
-// VS for the warp-shader path: pre-flips v so the transpiled shader's
-// texture(sampler_main, uv) stays consistent with the GL feedback orientation.
-const WARP_SHADER_VS = /* glsl */ `#version 300 es
-layout(location=0) in vec2 aPos;
-layout(location=1) in vec2 aUv;
-out vec2 vUv;
-void main() {
-  vUv = vec2(aUv.x, 1.0 - aUv.y);
   gl_Position = vec4(aPos, 0.0, 1.0);
 }`;
 
@@ -90,7 +77,7 @@ export class WarpMesh {
   /** Mesh cell count along Y (vertices = gridY + 1). */
   readonly gridY: number;
 
-  private prog: WebGLProgram;
+  private prog: Program;
   private vao: WebGLVertexArrayObject;
   private vbo: WebGLBuffer;
   private ibo: WebGLBuffer;
@@ -101,13 +88,11 @@ export class WarpMesh {
   private nx: Float32Array;
   private ny: Float32Array;
   private rad: Float32Array;
+  // per-vertex polar angle: static for a given aspect, so cached with `rad`
+  private ang: Float64Array;
 
-  private uPrev: WebGLUniformLocation | null;
-  private uDecay: WebGLUniformLocation | null;
-
-  // optional warp shader (transpiled preset warp shader)
-  private warpProg: WebGLProgram | null = null;
-  private warpLoc = new Map<string, WebGLUniformLocation | null>();
+  // optional warp shader (transpiled preset warp shader). Shared: not owned
+  private warpShader: PresetShader | null = null;
 
   // Per-vertex scratch, reused across every vertex of every frame. The driver
   // below runs (gridX+1)*(gridY+1) ≈ 1.8k times a frame, so it allocates
@@ -148,10 +133,9 @@ export class WarpMesh {
     this.nx = new Float32Array(vcount);
     this.ny = new Float32Array(vcount);
     this.rad = new Float32Array(vcount);
+    this.ang = new Float64Array(vcount);
 
-    this.prog = linkProgram(gl, VS, FS);
-    this.uPrev = gl.getUniformLocation(this.prog, "uPrev");
-    this.uDecay = gl.getUniformLocation(this.prog, "uDecay");
+    this.prog = Program.link(gl, VS, FS);
 
     this.vao = gl.createVertexArray()!;
     this.vbo = gl.createBuffer()!;
@@ -172,31 +156,18 @@ export class WarpMesh {
     gl.bindVertexArray(null);
   }
 
-  /** Install a transpiled warp shader (or clear it with null). */
-  setWarpShader(fragmentSrc: string | null): void {
-    const gl = this.gl;
-    if (this.warpProg) {
-      gl.deleteProgram(this.warpProg);
-      this.warpProg = null;
-    }
-    this.warpLoc.clear();
-    if (fragmentSrc)
-      this.warpProg = linkProgram(gl, WARP_SHADER_VS, fragmentSrc);
+  /**
+   * Install a linked warp shader (or clear it with null). The shader is
+   * shared, so the caller keeps ownership and releases it.
+   */
+  setWarpShader(shader: PresetShader | null): void {
+    this.warpShader = shader;
   }
 
   /** Whether a transpiled warp shader is currently installed. */
   get hasWarpShader(): boolean {
-    return this.warpProg !== null;
+    return this.warpShader !== null;
   }
-
-  private warpU = (name: string): WebGLUniformLocation | null => {
-    let l = this.warpLoc.get(name);
-    if (l === undefined) {
-      l = this.gl.getUniformLocation(this.warpProg!, name);
-      this.warpLoc.set(name, l);
-    }
-    return l;
-  };
 
   /**
    * Interleaved per-vertex data `[nx, ny, u, v]`, rows of `gridX + 1` vertices
@@ -217,7 +188,9 @@ export class WarpMesh {
         const ny = (y / this.gridY) * 2 - 1;
         this.nx[n] = nx;
         this.ny[n] = ny;
-        this.rad[n] = vertexRadAng(nx, ny, aspect).rad;
+        const polar = vertexRadAng(nx, ny, aspect);
+        this.rad[n] = polar.rad;
+        this.ang[n] = polar.ang;
         this.data[n * 4] = nx;
         this.data[n * 4 + 1] = ny;
         // identity warp UVs (D3D-oriented, like computeWarpUV output) so the
@@ -256,16 +229,15 @@ export class WarpMesh {
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.data);
     gl.disable(gl.BLEND);
 
-    if (this.warpProg && shaderState) {
-      gl.useProgram(this.warpProg);
-      bindShaderUniforms(gl, this.warpU, shaderState);
+    if (this.warpShader && shaderState) {
+      this.warpShader.program.use();
+      this.warpShader.binding.bind(shaderState);
       gl.drawElements(gl.TRIANGLES, this.indexCount, gl.UNSIGNED_INT, 0);
     } else {
-      gl.useProgram(this.prog);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, sourceTex);
-      gl.uniform1i(this.uPrev, 0);
-      gl.uniform1f(this.uDecay, decay);
+      this.prog.use();
+      bindTexture2D(gl, 0, sourceTex);
+      gl.uniform1i(this.prog.loc("uPrev"), 0);
+      gl.uniform1f(this.prog.loc("uDecay"), decay);
       gl.drawElements(gl.TRIANGLES, this.indexCount, gl.UNSIGNED_INT, 0);
     }
     gl.bindVertexArray(null);
@@ -310,10 +282,23 @@ export class WarpMesh {
     // Without per_pixel code every vertex shares the frame's motion params, so
     // there is nothing to read back and `motion` is used as-is.
     if (!hasPerPixel || !slot) {
+      // ...including the rotation, so its sine/cosine are computed once
+      const cosR = Math.cos(motion.rot);
+      const sinR = Math.sin(motion.rot);
       for (let i = 0; i < vcount; i++) {
         const nx = this.nx[i]!;
         const ny = this.ny[i]!;
-        computeWarpUVInto(uv, nx, ny, this.rad[i]!, motion, frame, aspect);
+        computeWarpUVInto(
+          uv,
+          nx,
+          ny,
+          this.rad[i]!,
+          motion,
+          frame,
+          aspect,
+          cosR,
+          sinR,
+        );
         this.data[i * 4 + 2] = uv.u;
         this.data[i * 4 + 3] = uv.v;
       }
@@ -347,7 +332,7 @@ export class WarpMesh {
       buf[s0] = nx * 0.5 * aspect.aspectX + 0.5;
       buf[s1] = ny * -0.5 * aspect.aspectY + 0.5;
       buf[s2] = rad;
-      buf[s3] = Math.atan2(-ny * aspect.aspectY, nx * aspect.aspectX);
+      buf[s3] = this.ang[i]!;
       buf[sZoom] = motion.zoom;
       buf[sZoomExp] = motion.zoomExp;
       buf[sRot] = motion.rot;
@@ -392,5 +377,13 @@ export class WarpMesh {
       }
     }
     return new Uint32Array(idx);
+  }
+
+  /** Delete the mesh's GL resources (not the shared warp shader). */
+  dispose(): void {
+    this.prog.dispose();
+    this.gl.deleteVertexArray(this.vao);
+    this.gl.deleteBuffer(this.vbo);
+    this.gl.deleteBuffer(this.ibo);
   }
 }

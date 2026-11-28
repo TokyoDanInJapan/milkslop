@@ -55,28 +55,60 @@ export function reversePropagate(
   gridY: number,
   mesh: Float32Array,
 ): [number, number] {
+  const out: [number, number] = [0, 0];
+  reversePropagateInto(out, fx, fy, gridX, gridY, mesh);
+  return out;
+}
+
+/**
+ * {@link reversePropagate}, writing into a caller-owned pair so the per-vector
+ * loop allocates nothing.
+ *
+ * @param out - Receives `[fx2, fy2]`. Overwritten.
+ * @param fx - Screen x in 0..1.
+ * @param fy - Screen y in 0..1 (bottom-up, clip-space orientation).
+ * @param gridX - Warp mesh columns.
+ * @param gridY - Warp mesh rows.
+ * @param mesh - Interleaved `[nx, ny, u, v]` vertex data (see WarpMesh).
+ */
+export function reversePropagateInto(
+  out: [number, number],
+  fx: number,
+  fy: number,
+  gridX: number,
+  gridY: number,
+  mesh: Float32Array,
+): void {
   const y0 = Math.floor(fy * gridY);
   const dy = fy * gridY - y0;
   const x0 = Math.floor(fx * gridX);
   const dx = fx * gridX - x0;
   const x1 = x0 + 1;
   const y1 = y0 + 1;
-  if (x0 < 0 || y0 < 0 || x1 > gridX || y1 > gridY) return [fx, fy];
+  if (x0 < 0 || y0 < 0 || x1 > gridX || y1 > gridY) {
+    out[0] = fx;
+    out[1] = fy;
+    return;
+  }
 
   const stride = gridX + 1;
-  const u = (x: number, y: number): number => mesh[(y * stride + x) * 4 + 2]!;
-  const v = (x: number, y: number): number => mesh[(y * stride + x) * 4 + 3]!;
+  // [u, v] sit at offsets 2 and 3 of each 4-float vertex
+  const i00 = (y0 * stride + x0) * 4 + 2;
+  const i10 = (y0 * stride + x1) * 4 + 2;
+  const i01 = (y1 * stride + x0) * 4 + 2;
+  const i11 = (y1 * stride + x1) * 4 + 2;
 
-  let tu = u(x0, y0) * (1 - dx) * (1 - dy);
-  let tv = v(x0, y0) * (1 - dx) * (1 - dy);
-  tu += u(x1, y0) * dx * (1 - dy);
-  tv += v(x1, y0) * dx * (1 - dy);
-  tu += u(x0, y1) * (1 - dx) * dy;
-  tv += v(x0, y1) * (1 - dx) * dy;
-  tu += u(x1, y1) * dx * dy;
-  tv += v(x1, y1) * dx * dy;
+  let tu = mesh[i00]! * (1 - dx) * (1 - dy);
+  let tv = mesh[i00 + 1]! * (1 - dx) * (1 - dy);
+  tu += mesh[i10]! * dx * (1 - dy);
+  tv += mesh[i10 + 1]! * dx * (1 - dy);
+  tu += mesh[i01]! * (1 - dx) * dy;
+  tv += mesh[i01 + 1]! * (1 - dx) * dy;
+  tu += mesh[i11]! * dx * dy;
+  tv += mesh[i11 + 1]! * dx * dy;
 
-  return [tu, 1 - tv];
+  out[0] = tu;
+  out[1] = 1 - tv;
 }
 
 /**
@@ -91,6 +123,8 @@ export function reversePropagate(
  * @param mesh - Interleaved `[nx, ny, u, v]` warp mesh vertex data.
  * @param texSizeX - Feedback texture width (sets the minimum trail length).
  * @param out - Receives clip-space `[x, y]` pairs, two per line.
+ * @param stride - Floats per vertex in `out`. The position is written to the
+ *   first two; any others are left for the caller (default 2: packed pairs).
  * @returns The number of vertices written (2 per line).
  */
 export function motionVectorVerts(
@@ -100,6 +134,7 @@ export function motionVectorVerts(
   mesh: Float32Array,
   texSizeX: number,
   out: Float32Array,
+  stride = 2,
 ): number {
   let nX = Math.floor(p.mvX);
   let nY = Math.floor(p.mvY);
@@ -120,6 +155,7 @@ export function motionVectorVerts(
   if (dx > 1) dx = 1;
   if (dy > 1) dy = 1;
   const minLen = 1 / texSizeX;
+  const src: [number, number] = [0, 0];
 
   let n = 0;
   for (let y = 0; y < nY; y++) {
@@ -131,7 +167,9 @@ export function motionVectorVerts(
       fx += p.mvDx;
       if (fx <= 0.0001 || fx >= 0.9999) continue;
 
-      let [fx2, fy2] = reversePropagate(fx, fy, gridX, gridY, mesh);
+      reversePropagateInto(src, fx, fy, gridX, gridY, mesh);
+      let fx2 = src[0];
+      let fy2 = src[1];
 
       // enforce minimum trail length
       let ddx = (fx2 - fx) * p.mvL;
@@ -150,10 +188,10 @@ export function motionVectorVerts(
       fx2 = fx + ddx;
       fy2 = fy + ddy;
 
-      out[n * 2] = fx * 2 - 1;
-      out[n * 2 + 1] = fy * 2 - 1;
-      out[n * 2 + 2] = fx2 * 2 - 1;
-      out[n * 2 + 3] = fy2 * 2 - 1;
+      out[n * stride] = fx * 2 - 1;
+      out[n * stride + 1] = fy * 2 - 1;
+      out[(n + 1) * stride] = fx2 * 2 - 1;
+      out[(n + 1) * stride + 1] = fy2 * 2 - 1;
       n += 2;
     }
   }
@@ -164,7 +202,6 @@ export function motionVectorVerts(
 export class MotionVectors {
   private gl: WebGL2RenderingContext;
   private batch: ColourBatch;
-  private scratch = new Float32Array(MAX_MV_VERTS * 2);
 
   /** Set up the GL batch used to draw the motion-vector field. */
   constructor(gl: WebGL2RenderingContext) {
@@ -181,25 +218,30 @@ export class MotionVectors {
     texSizeX: number,
   ): void {
     if (p.a < 0.001) return;
+    // positions go straight into the batch's interleaved buffer
+    const buf = this.batch.buffer;
     const count = motionVectorVerts(
       p,
       gridX,
       gridY,
       mesh,
       texSizeX,
-      this.scratch,
+      buf,
+      FLOATS_PER_VERT,
     );
     if (count === 0) return;
-    const buf = this.batch.buffer;
     for (let i = 0; i < count; i++) {
       const o = i * FLOATS_PER_VERT;
-      buf[o] = this.scratch[i * 2]!;
-      buf[o + 1] = this.scratch[i * 2 + 1]!;
       buf[o + 2] = p.r;
       buf[o + 3] = p.g;
       buf[o + 4] = p.b;
       buf[o + 5] = p.a;
     }
     this.batch.draw(this.gl.LINES, count, false);
+  }
+
+  /** Delete the GL resources. */
+  dispose(): void {
+    this.batch.dispose();
   }
 }

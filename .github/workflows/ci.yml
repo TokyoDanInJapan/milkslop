@@ -23,3 +23,19 @@ jobs:
       - run: npm run format:check
       - run: npm test
       - run: npm run build
+
+  # The GPU-bound code (framebuffers, shader passes, the render loop) cannot run
+  # under vitest, so it is exercised in headless Chrome with software WebGL2.
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # every preset shader must compile and link in a real WebGL2 context
+      - run: npm run check-shaders
+      # the app renders every bundled preset, blends, resizes and freezes
+      - run: npm run smoke

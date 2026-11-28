@@ -8,15 +8,24 @@
  */
 
 import {
+  createRenderShared,
+  disposeRenderShared,
   Renderer,
   type AudioFrame,
+  type RenderShared,
   type ShaderCompileError,
 } from "../render/Renderer.ts";
+import {
+  preparePreset,
+  type PreparedPreset,
+} from "../render/PreparedPreset.ts";
 import { Present } from "../render/Present.ts";
 import { RenderTarget } from "../render/RenderTarget.ts";
-import { parseMilk, CompiledPreset } from "../preset/index.ts";
+import type { EquationError } from "../preset/index.ts";
+import { Globals } from "../eel/index.ts";
 import { SoundAnalyser } from "../audio/SoundAnalyser.ts";
 import { tunables, constants } from "../config.ts";
+import { fitRenderSize } from "./renderSize.ts";
 
 /** A named preset source in the playlist. */
 export interface PresetEntry {
@@ -65,17 +74,46 @@ export interface VisualiserOptions {
   hardCutLoudness?: number;
   /** hard-cut threshold decay time constant in seconds (original default 60) */
   hardCutHalflife?: number;
+  /** internal render resolution budget in pixels (see `fitRenderSize`) */
+  maxRenderPixels?: number;
   /**
    * Callback for shader-compile failures (see {@link Visualiser.onShaderError}).
    * Passing it here (rather than assigning the property afterwards) lets the
    * constructor report failures in the initial preset too.
    */
   onShaderError?: (name: string, errors: readonly ShaderCompileError[]) => void;
+  /** Callback for equation-compile failures (see {@link Visualiser.onEquationError}). */
+  onEquationError?: (name: string, errors: readonly EquationError[]) => void;
+  /** Callback for presets that could not be loaded (see {@link Visualiser.onLoadError}). */
+  onLoadError?: (name: string, message: string) => void;
+}
+
+/**
+ * Seconds a canvas size must hold steady before the internal render targets
+ * are reallocated to match. Dragging a window edge changes the size every
+ * frame, and each reallocation recreates (and blanks) every float target.
+ */
+const RESIZE_SETTLE_SECONDS = 0.15;
+
+/**
+ * Seconds after a preset settles before the next one is prepared. Far enough
+ * in to stay clear of the transition itself, early enough to finish well
+ * before the next one.
+ */
+const PREPARE_AFTER_SECONDS = 1.5;
+
+/** A preset prepared ahead of its transition. */
+interface Prepared {
+  index: number;
+  /** The playlist entry it was prepared from (detects playlist changes). */
+  entry: PresetEntry;
+  preset: PreparedPreset;
 }
 
 /** Top-level visualiser: playlist, cycling, hard cuts, and crossfade blending. */
 export class Visualiser {
   private gl: WebGL2RenderingContext;
+  private shared: RenderShared;
   private slotA: Renderer;
   private slotB: Renderer;
   private present: Present;
@@ -84,7 +122,12 @@ export class Visualiser {
   // by both renderer slots so a sampler_<name> resolves regardless of slot
   private userTextures = new Map<string, WebGLTexture>();
 
+  // gmegabuf + reg00..reg99: shared by every preset, as in MilkDrop, so a
+  // preset can read what the previous one left behind
+  private globals = new Globals();
+
   private playlist: PresetEntry[];
+  private names: string[];
   private index = 0;
   // index held by the `previous` slot during a live (non-capture) blend, so a
   // re-selection of it can reverse the crossfade instead of restarting one
@@ -107,18 +150,35 @@ export class Visualiser {
   // (pop-free) rather than from a live slot. Two targets are ping-ponged so an
   // interrupt of an already-capture-based blend can read the current source
   // while writing the next snapshot. `fromCapture` selects that source while
-  // set. `captureSrc` is the target currently feeding the blend.
-  private captureA: RenderTarget | null = null;
-  private captureB: RenderTarget | null = null;
+  // set. `captureSrc` is the target currently feeding the blend. Both are
+  // allocated on first use: most sessions never interrupt a blend.
+  private captures: [RenderTarget | null, RenderTarget | null] = [null, null];
   private captureSrc: RenderTarget | null = null;
   private fromCapture = false;
 
+  // canvas (presentation) size, and the internal render size derived from it
+  private canvasW: number;
+  private canvasH: number;
   private w: number;
   private h: number;
+  private maxRenderPixels: number;
+  // seconds the canvas size has differed from what the targets were built for
+  private resizePending = 0;
 
-  // hard-cut detection (faithful port of RenderFrame's loudness logic):
-  // its own `SoundAnalyser` for imm_rel bands + a self-raising/decaying threshold
-  private hardCutAnalyser = new SoundAnalyser();
+  // The next preset, chosen and prepared (parsed, compiled, transpiled, its
+  // shaders compiling in the background) shortly after each switch, so the
+  // transition frame itself only links ready programs.
+  private prepared: Prepared | null = null;
+  // whether preparing ahead has been tried since the last switch (so a preset
+  // that cannot be prepared is not retried every frame)
+  private prepareTried = false;
+  // entries that could not be loaded: skipped when choosing the next preset
+  private broken = new WeakSet<PresetEntry>();
+
+  // one band analysis per frame, shared by both slots and the hard-cut test
+  private analyser = new SoundAnalyser();
+  // hard-cut detection (faithful port of RenderFrame's loudness logic): the
+  // imm_rel bands against a self-raising/decaying threshold
   private hardCutLoudness: number;
   private hardCutHalflife: number;
   private hardCutThresh: number;
@@ -130,8 +190,8 @@ export class Visualiser {
    * Create the two render slots and load the first preset.
    *
    * @param gl - The WebGL2 context to render with.
-   * @param w - Internal render width in pixels.
-   * @param h - Internal render height in pixels.
+   * @param w - Canvas (presentation) width in pixels.
+   * @param h - Canvas (presentation) height in pixels.
    * @param playlist - Initial preset playlist (falls back to a blank preset if empty).
    * @param opts - Optional timing/shuffle/hard-cut overrides (default to config).
    */
@@ -142,11 +202,10 @@ export class Visualiser {
     playlist: PresetEntry[],
     opts: VisualiserOptions = {},
   ) {
-    this.w = w;
-    this.h = h;
     this.playlist = playlist.length
       ? playlist
       : [{ name: "blank", source: "[preset00]\n" }];
+    this.names = this.playlist.map((p) => p.name);
     this.timeBetweenPresets =
       opts.timeBetweenPresets ?? tunables.timeBetweenPresets;
     this.blendDuration = opts.blendDuration ?? tunables.blendDuration;
@@ -155,19 +214,29 @@ export class Visualiser {
     this.hardCutLoudness = opts.hardCutLoudness ?? tunables.hardCutLoudness;
     this.hardCutHalflife = opts.hardCutHalflife ?? tunables.hardCutHalflife;
     this.hardCutThresh = this.hardCutLoudness * 2;
+    this.maxRenderPixels = opts.maxRenderPixels ?? tunables.maxRenderPixels;
+
+    this.canvasW = w;
+    this.canvasH = h;
+    const size = fitRenderSize(w, h, this.maxRenderPixels);
+    this.w = size.w;
+    this.h = size.h;
 
     this.gl = gl;
-    this.slotA = new Renderer(gl, w, h, this.userTextures);
-    this.slotB = new Renderer(gl, w, h, this.userTextures);
+    this.shared = createRenderShared(gl, this.userTextures);
+    this.slotA = new Renderer(gl, this.w, this.h, this.shared);
+    this.slotB = new Renderer(gl, this.w, this.h, this.shared);
     this.present = new Present(gl);
-    this.captureA = new RenderTarget(gl, w, h);
-    this.captureB = new RenderTarget(gl, w, h);
 
     this.current = this.slotA;
     this.onShaderError = opts.onShaderError ?? null;
-    this.current.loadPreset(this.compile(this.index), this.presetLifetime());
-    if (this.current.shaderErrors.length)
-      this.onShaderError?.(this.currentName, this.current.shaderErrors);
+    this.onEquationError = opts.onEquationError ?? null;
+    this.onLoadError = opts.onLoadError ?? null;
+    const first = this.prepare(this.index);
+    if (first) {
+      this.current.loadPreset(first, this.presetLifetime());
+      this.reportProblems(this.current);
+    }
   }
 
   /** Name of the currently-active preset (`"?"` if unknown). */
@@ -178,13 +247,20 @@ export class Visualiser {
   get isBlending(): boolean {
     return this.blending;
   }
-  /** The names of every preset in the playlist, in order. */
-  get presetNames(): string[] {
-    return this.playlist.map((p) => p.name);
+  /**
+   * The names of every preset in the playlist, in order. The same array is
+   * returned until the playlist changes, so callers can compare by identity.
+   */
+  get presetNames(): readonly string[] {
+    return this.names;
   }
   /** Playlist index of the currently-active preset. */
   get currentIndex(): number {
     return this.index;
+  }
+  /** The internal render resolution currently in use, in pixels. */
+  get renderSize(): { w: number; h: number } {
+    return { w: this.w, h: this.h };
   }
 
   /** Optional callback fired when the active preset changes. */
@@ -197,6 +273,20 @@ export class Visualiser {
   onShaderError:
     ((name: string, errors: readonly ShaderCompileError[]) => void) | null =
     null;
+
+  /**
+   * Optional callback fired when a newly-loaded preset has one or more equation
+   * blocks that failed to compile. Those blocks are skipped; the rest of the
+   * preset runs.
+   */
+  onEquationError:
+    ((name: string, errors: readonly EquationError[]) => void) | null = null;
+
+  /**
+   * Optional callback fired when a preset could not be loaded at all. The
+   * visualiser stays on the preset it was showing.
+   */
+  onLoadError: ((name: string, message: string) => void) | null = null;
 
   /**
    * Register dropped images as user textures. A preset shader referencing
@@ -242,6 +332,8 @@ export class Visualiser {
   ): void {
     if (!entries.length) return;
     this.playlist = entries;
+    this.names = entries.map((p) => p.name);
+    this.prepared = null;
     this.transitionTo(0, blendDuration);
   }
 
@@ -250,6 +342,7 @@ export class Visualiser {
     if (!entries.length) return;
     const firstNew = this.playlist.length;
     this.playlist = this.playlist.concat(entries);
+    this.names = this.playlist.map((p) => p.name);
     if (jump) this.transitionTo(firstNew, this.blendDuration);
   }
 
@@ -286,20 +379,99 @@ export class Visualiser {
     this.onPresetChange?.(this.currentName, this.index);
   }
 
-  /** Resize both render slots to a new internal resolution. */
+  /**
+   * Tell the visualiser the canvas size. The image is presented at this size
+   * straight away. The internal render targets follow once the size has held
+   * steady for a moment (see {@link RESIZE_SETTLE_SECONDS}), at the resolution
+   * the pixel budget allows.
+   *
+   * @param w - Canvas backing-store width in pixels.
+   * @param h - Canvas backing-store height in pixels.
+   */
   resize(w: number, h: number): void {
-    this.w = w;
-    this.h = h;
-    this.slotA.resize(w, h);
-    this.slotB.resize(w, h);
-    this.captureA?.resize(w, h);
-    this.captureB?.resize(w, h);
+    if (w === this.canvasW && h === this.canvasH) return;
+    this.canvasW = w;
+    this.canvasH = h;
+    this.resizePending = 0;
+  }
+
+  /** Reallocate the render targets once a new canvas size has settled. */
+  private settleResize(dt: number): void {
+    const size = fitRenderSize(
+      this.canvasW,
+      this.canvasH,
+      this.maxRenderPixels,
+    );
+    if (size.w === this.w && size.h === this.h) return;
+    this.resizePending += dt;
+    if (this.resizePending < RESIZE_SETTLE_SECONDS) return;
+    this.resizePending = 0;
+    this.w = size.w;
+    this.h = size.h;
+    this.slotA.resize(size.w, size.h);
+    this.slotB.resize(size.w, size.h);
+    for (const c of this.captures) c?.resize(size.w, size.h);
   }
 
   /** Advance to the next preset with a blend (or instantly if duration ≤ 0). */
   next(blendDuration = this.blendDuration): void {
     if (this.blending) return; // ignore while already transitioning
-    this.transitionTo(this.pickNext(), blendDuration);
+    this.transitionTo(this.upcoming()?.index ?? this.pickNext(), blendDuration);
+  }
+
+  /** The prepared next preset, if it is still valid for the playlist. */
+  private upcoming(): Prepared | null {
+    const p = this.prepared;
+    if (p && this.playlist[p.index] === p.entry && p.index !== this.index)
+      return p;
+    return null;
+  }
+
+  /**
+   * Parse, compile and transpile the preset at playlist index `i`.
+   *
+   * @returns The prepared preset, or `null` (after reporting through
+   *   {@link onLoadError}) if it could not be prepared at all.
+   */
+  private prepare(i: number): PreparedPreset | null {
+    const entry = this.playlist[i]!;
+    try {
+      return preparePreset(entry.source, entry.name, this.globals);
+    } catch (err) {
+      this.broken.add(entry);
+      this.onLoadError?.(
+        entry.name,
+        err instanceof Error ? err.message : String(err),
+      );
+      return null;
+    }
+  }
+
+  /**
+   * Choose and prepare the next preset ahead of its transition, and start its
+   * shaders compiling in the background.
+   */
+  private prepareAhead(): void {
+    this.prepareTried = true;
+    if (this.playlist.length <= 1) return;
+    const index = this.pickNext();
+    const preset = this.prepare(index);
+    if (!preset) return;
+    this.prepared = { index, entry: this.playlist[index]!, preset };
+    this.current.prewarm(preset);
+  }
+
+  /** Report a freshly-loaded preset's shader and equation compile failures. */
+  private reportProblems(slot: Renderer): void {
+    if (slot.shaderErrors.length)
+      this.onShaderError?.(this.currentName, slot.shaderErrors);
+    if (slot.equationErrors.length)
+      this.onEquationError?.(this.currentName, slot.equationErrors);
+  }
+
+  /** The capture target at `i`, allocated on first use. */
+  private capture(i: 0 | 1): RenderTarget {
+    return (this.captures[i] ??= new RenderTarget(this.gl, this.w, this.h));
   }
 
   /**
@@ -311,8 +483,19 @@ export class Visualiser {
    * new crossfade resumes from it (pop-free), instead of snapping to the
    * abandoned blend's target. Auto-cycling keeps its own guard in {@link next}
    * so it never stacks a new blend on top of a running one.
+   *
+   * The preset is prepared before any state changes, so one that cannot be
+   * loaded leaves the visualiser exactly as it was.
    */
   private transitionTo(index: number, blendDuration: number): void {
+    const ahead = this.upcoming();
+    const preset =
+      ahead && ahead.index === index ? ahead.preset : this.prepare(index);
+    this.prepared = null;
+    this.prepareTried = false;
+    this.sinceSwitch = 0;
+    if (!preset) return;
+
     // Interrupting a running crossfade: snapshot the live composite into the
     // idle capture target first (before the incoming load overwrites a slot), so
     // the new blend resumes from exactly what's on screen. The "from" image is
@@ -320,11 +503,12 @@ export class Visualiser {
     // already capture-based - reading that capture while writing the other is why
     // the targets ping-pong (otherwise a chained interrupt would lose the
     // on-screen image and pop to a wrong/stale frame).
-    const interrupting =
-      this.blending && blendDuration > 0 && this.captureA !== null;
+    const interrupting = this.blending && blendDuration > 0;
     if (interrupting) {
       const dst =
-        this.captureSrc === this.captureA ? this.captureB! : this.captureA!;
+        this.captureSrc === this.captures[0]
+          ? this.capture(1)
+          : this.capture(0);
       const fromTex = this.fromCapture
         ? this.captureSrc!.tex
         : this.previous
@@ -344,10 +528,8 @@ export class Visualiser {
     this.prevIndex = this.index;
     this.index = index;
     const incoming = this.current === this.slotA ? this.slotB : this.slotA;
-    incoming.loadPreset(this.compile(this.index), this.presetLifetime());
-    this.sinceSwitch = 0;
-    if (incoming.shaderErrors.length)
-      this.onShaderError?.(this.currentName, incoming.shaderErrors);
+    incoming.loadPreset(preset, this.presetLifetime());
+    this.reportProblems(incoming);
 
     if (blendDuration <= 0) {
       this.current = incoming;
@@ -379,10 +561,16 @@ export class Visualiser {
    */
   frame(audio: AudioFrame, dt: number, fps = 60): void {
     this.sinceSwitch += dt;
+    this.settleResize(dt);
+
+    // One band analysis per frame, for both slots and the hard-cut test.
+    const bands = this.analyser.update(audio.spectrum, dt || 1 / 60);
 
     // Run the hard-cut threshold dynamics every frame (as the original does),
     // but only act on a trigger when not already mid-blend (≈ "no load underway").
-    const wantHardCut = this.hardCutsEnabled && this.detectHardCut(audio, dt);
+    const loudness = bands.bass + bands.mid + bands.treb;
+    const wantHardCut =
+      this.detectHardCut(loudness, dt) && this.hardCutsEnabled;
 
     if (this.blending) {
       this.blendProgress += dt / this.blendDur;
@@ -396,15 +584,37 @@ export class Visualiser {
         this.next(0); // instant
       } else if (this.sinceSwitch >= this.timeBetweenPresets) {
         this.next();
+      } else if (
+        !this.prepareTried &&
+        this.sinceSwitch >=
+          Math.min(PREPARE_AFTER_SECONDS, this.timeBetweenPresets / 2)
+      ) {
+        this.prepareAhead();
       }
     }
 
     // render the active preset(s). On a capture-blend only `current` is live
-    this.current.frame(audio, dt, fps);
-    if (this.blending && this.previous) this.previous.frame(audio, dt, fps);
+    this.current.frame(audio, bands, dt, fps);
+    if (this.blending && this.previous)
+      this.previous.frame(audio, bands, dt, fps);
 
-    // present / crossfade to screen. The "from" image is the outgoing slot for a
-    // normal blend, or the frozen capture for an interrupted one.
+    this.presentToScreen();
+  }
+
+  /**
+   * Present the image as it stands, without advancing anything: no equations,
+   * no feedback, no blend progress, no audio. Used while frozen, so the picture
+   * genuinely holds (and still fills the canvas if it is resized meanwhile).
+   */
+  redraw(): void {
+    this.presentToScreen();
+  }
+
+  /**
+   * Present / crossfade to the screen. The "from" image is the outgoing slot
+   * for a normal blend, or the frozen capture for an interrupted one.
+   */
+  private presentToScreen(): void {
     const fromTex = !this.blending
       ? null
       : this.fromCapture
@@ -414,8 +624,8 @@ export class Visualiser {
       this.current.outputTexture,
       fromTex,
       this.blendProgress,
-      this.w,
-      this.h,
+      this.canvasW,
+      this.canvasH,
     );
   }
 
@@ -427,11 +637,10 @@ export class Visualiser {
    * `hardCutLoudness` with the original's per-frame multiplier. Updates the
    * threshold every frame and returns whether a cut should fire this frame.
    */
-  private detectHardCut(audio: AudioFrame, dt: number): boolean {
-    const b = this.hardCutAnalyser.update(audio.spectrum, dt);
+  private detectHardCut(loudness: number, dt: number): boolean {
     const r = stepHardCut(
       this.hardCutThresh,
-      b.bass + b.mid + b.treb,
+      loudness,
       this.hardCutLoudness,
       this.hardCutHalflife,
       dt > 0 ? 1 / dt : 60,
@@ -443,9 +652,11 @@ export class Visualiser {
   /**
    * The cached `fRating` (0..5, default 3) of playlist entry `i`, used for
    * rating-weighted shuffle: a 5-star preset is picked 5× as often as a 1-star.
+   * An entry that failed to load weighs 0, so it is not picked again.
    */
   private ratingOf(i: number): number {
     const entry = this.playlist[i]!;
+    if (this.broken.has(entry)) return 0;
     let r = this.ratings.get(entry);
     if (r === undefined) {
       const m = entry.source.match(/^fRating=([\d.]+)/m);
@@ -471,7 +682,13 @@ export class Visualiser {
         }
       }
     }
-    return (this.index + 1) % this.playlist.length;
+    // sequential: the next entry that is not known to be unloadable
+    const n = this.playlist.length;
+    for (let step = 1; step < n; step++) {
+      const i = (this.index + step) % n;
+      if (!this.broken.has(this.playlist[i]!)) return i;
+    }
+    return (this.index + 1) % n;
   }
 
   /** Intended on-screen lifetime of a preset in seconds (display time + blend). */
@@ -479,9 +696,20 @@ export class Visualiser {
     return this.timeBetweenPresets + this.blendDuration;
   }
 
-  /** Parse and compile the preset source at playlist index `i`. */
-  private compile(i: number): CompiledPreset {
-    const entry = this.playlist[i]!;
-    return new CompiledPreset(parseMilk(entry.source, entry.name));
+  /**
+   * Delete every GL resource the visualiser created: both render slots, the
+   * shared shaders and noise textures, the captures and the user textures. The
+   * visualiser must not be used afterwards.
+   */
+  dispose(): void {
+    this.slotA.dispose();
+    this.slotB.dispose();
+    this.present.dispose();
+    for (const c of this.captures) c?.dispose();
+    this.captures = [null, null];
+    disposeRenderShared(this.gl, this.shared);
+    for (const tex of this.userTextures.values()) this.gl.deleteTexture(tex);
+    this.userTextures.clear();
+    this.prepared = null;
   }
 }

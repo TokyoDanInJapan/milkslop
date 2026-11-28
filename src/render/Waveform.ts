@@ -12,9 +12,9 @@
  * strips or points with the original's 4-pass thick-line fattening.
  */
 
-import { linkProgram } from "./gl.ts";
+import { Program } from "./gl.ts";
 import type { Aspect } from "./warp.ts";
-import { applyThickPass, THICK_PASSES } from "./thickLines.ts";
+import { THICK_PASSES, thickPassOffset } from "./thickLines.ts";
 import { constants } from "../config.ts";
 
 /** Samples actually used per frame (defines.h:188; the buffer holds 576). */
@@ -366,7 +366,8 @@ export interface WaveDrawParams extends WaveBuildParams {
 
 const VS = /* glsl */ `#version 300 es
 layout(location=0) in vec2 aPos;
-void main() { gl_PointSize = 1.0; gl_Position = vec4(aPos, 0.0, 1.0); }`;
+uniform vec2 uOffset;
+void main() { gl_PointSize = 1.0; gl_Position = vec4(aPos + uOffset, 0.0, 1.0); }`;
 
 const FS = /* glsl */ `#version 300 es
 precision highp float;
@@ -377,10 +378,9 @@ void main() { fragColor = uColor; }`;
 /** Draws the basic waveform overlay into the feedback buffer. */
 export class Waveform {
   private gl: WebGL2RenderingContext;
-  private prog: WebGLProgram;
+  private prog: Program;
   private vao: WebGLVertexArrayObject;
   private vbo: WebGLBuffer;
-  private uColor: WebGLUniformLocation | null;
   private tess = new Float32Array((NUM_WAVEFORM_SAMPLES + 3) * 2 * 2);
   // buildWave's vertex scratch, owned here so a frame allocates nothing
   private verts = new Float32Array(WAVE_VERT_FLOATS);
@@ -388,8 +388,7 @@ export class Waveform {
   /** Compile the waveform shader and set up its GL resources. */
   constructor(gl: WebGL2RenderingContext) {
     this.gl = gl;
-    this.prog = linkProgram(gl, VS, FS);
-    this.uColor = gl.getUniformLocation(this.prog, "uColor");
+    this.prog = Program.link(gl, VS, FS);
     this.vao = gl.createVertexArray()!;
     this.vbo = gl.createBuffer()!;
     gl.bindVertexArray(this.vao);
@@ -444,10 +443,10 @@ export class Waveform {
         ) + nBreak;
     }
 
-    gl.useProgram(this.prog);
+    this.prog.use();
     gl.bindVertexArray(this.vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
-    gl.uniform4f(this.uColor, r, g, b, built.alpha);
+    gl.uniform4f(this.prog.loc("uColor"), r, g, b, built.alpha);
     gl.enable(gl.BLEND);
     if (p.additive) gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
     else gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -456,9 +455,13 @@ export class Waveform {
     const passes = (p.thick || p.dots) && texW >= 512 ? THICK_PASSES : 1;
     const xInc = 2 / texW;
     const yInc = 2 / texH;
+    // upload once; each thick pass is the same geometry nudged in the vertex
+    // shader by the pass's cumulative offset
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.tess.subarray(0, nVerts * 2));
+    const uOffset = this.prog.loc("uOffset");
     for (let it = 0; it < passes; it++) {
-      applyThickPass(this.tess, nVerts, 2, it, xInc, yInc);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.tess.subarray(0, nVerts * 2));
+      const off = thickPassOffset(it);
+      gl.uniform2f(uOffset, off[0] * xInc, off[1] * yInc);
       if (nBreak === -1) {
         gl.drawArrays(mode, 0, nVerts);
       } else {
@@ -468,5 +471,12 @@ export class Waveform {
     }
     gl.disable(gl.BLEND);
     gl.bindVertexArray(null);
+  }
+
+  /** Delete the GL resources. */
+  dispose(): void {
+    this.prog.dispose();
+    this.gl.deleteVertexArray(this.vao);
+    this.gl.deleteBuffer(this.vbo);
   }
 }

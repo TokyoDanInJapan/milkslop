@@ -59,3 +59,28 @@ export function applyThickPass(
     verts[o + 1] = verts[o + 1]! + dy;
   }
 }
+
+/**
+ * The **cumulative** offset of pass `pass` in texel multiples - where
+ * {@link applyThickPass} leaves the geometry after passes `0..pass`. Lets a
+ * renderer upload the geometry once and translate it in the vertex shader
+ * instead of rewriting and re-uploading the buffer for every pass.
+ *
+ * @param pass - Pass index, 0..{@link THICK_PASSES}-1.
+ * @returns The `[x, y]` offset in texels (`[0, 0]` for an out-of-range pass).
+ */
+export function thickPassOffset(pass: number): readonly [number, number] {
+  return CUMULATIVE_STEPS[pass] ?? CUMULATIVE_STEPS[0]!;
+}
+
+const CUMULATIVE_STEPS: readonly (readonly [number, number])[] = (() => {
+  const out: [number, number][] = [];
+  let x = 0;
+  let y = 0;
+  for (const [dx, dy] of THICK_PASS_STEPS) {
+    x += dx;
+    y += dy;
+    out.push([x, y]);
+  }
+  return out;
+})();

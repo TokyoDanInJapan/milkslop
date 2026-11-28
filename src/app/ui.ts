@@ -139,7 +139,11 @@ export class UI {
   private titleTimer = 0;
   private noticeTimer = 0;
   // cached playlist so the search box can re-filter without a round-trip
-  private names: string[] = [];
+  private names: readonly string[] = [];
+  // what the seek bar currently shows, so setPlayback only writes on a change
+  private shownSeekable: boolean | null = null;
+  private shownSeekValue: string | null = null;
+  private shownSeekText: string | null = null;
   private currentIndex = 0;
   private filter = "";
   private searchTimer = 0;
@@ -558,16 +562,33 @@ export class UI {
    * the scrub.
    */
   setPlayback(current: number, duration: number): void {
+    // Called every rendered frame, but the readout only changes once a second
+    // and the bar by a thousandth at a time: touch the DOM only on a change.
     const has = Number.isFinite(duration) && duration > 0;
-    this.seekInput.disabled = !has;
-    if (!has) {
-      this.seekInput.value = "0";
-      this.seekTime.textContent = "0:00 / 0:00";
-      return;
+    const value =
+      has && !this.seeking
+        ? String(Math.round((current / duration) * 1000))
+        : has
+          ? null // mid-scrub: leave the bar alone
+          : "0";
+    const text = has
+      ? `${fmtTime(current)} / ${fmtTime(duration)}`
+      : "0:00 / 0:00";
+    // the user is moving the bar themselves: forget what we last wrote, so the
+    // true position is restored once they let go
+    if (this.seeking) this.shownSeekValue = null;
+    if (has !== this.shownSeekable) {
+      this.shownSeekable = has;
+      this.seekInput.disabled = !has;
     }
-    if (!this.seeking)
-      this.seekInput.value = String(Math.round((current / duration) * 1000));
-    this.seekTime.textContent = `${fmtTime(current)} / ${fmtTime(duration)}`;
+    if (value !== null && value !== this.shownSeekValue) {
+      this.shownSeekValue = value;
+      this.seekInput.value = value;
+    }
+    if (text !== this.shownSeekText) {
+      this.shownSeekText = text;
+      this.seekTime.textContent = text;
+    }
   }
 
   /** Reflect hard-cut on/off state on the toolbar button. */
@@ -614,15 +635,18 @@ export class UI {
   }
 
   /** Populate the preset panel with `names` and highlight the `current` index. */
-  setPresetList(names: string[], current: number): void {
+  setPresetList(names: readonly string[], current: number): void {
     // The render loop calls this a couple of times a second (to refresh the FPS
     // readout / current highlight). Only rebuild the item DOM when the playlist
     // actually changed - otherwise just move the highlight. Rebuilding every
     // time destroys the item under the cursor and drops in-flight clicks, so a
     // selection would sometimes silently fail.
+    // The visualiser hands back the same array until the playlist changes, so
+    // the common case is an identity check rather than a walk of every name.
     const sameList =
-      names.length === this.names.length &&
-      names.every((n, i) => n === this.names[i]);
+      names === this.names ||
+      (names.length === this.names.length &&
+        names.every((n, i) => n === this.names[i]));
     this.names = names;
     this.currentIndex = current;
     this.listCount.textContent = String(names.length);

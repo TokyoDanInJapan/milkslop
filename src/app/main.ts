@@ -64,16 +64,27 @@ let frozen = false;
 let sensitivity = 1; // desired audio sensitivity, applied once an engine exists
 let fpsCap = 60; // frame-rate cap in Hz; 0 = off (render every animation frame)
 
+// The canvas's CSS size only changes on a layout change, so it is re-measured
+// when a ResizeObserver (or a devicePixelRatio change) says so, rather than
+// reading layout on every frame.
+let sizeDirty = true;
+let lastDpr = 0;
+new ResizeObserver(() => (sizeDirty = true)).observe(canvas);
+
 /** Match the canvas backing store to its CSS size (DPR-aware, capped at 2×). */
 function sizeCanvas(): { w: number; h: number } {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const w = Math.max(16, Math.floor(canvas.clientWidth * dpr));
-  const h = Math.max(16, Math.floor(canvas.clientHeight * dpr));
-  if (canvas.width !== w || canvas.height !== h) {
-    canvas.width = w;
-    canvas.height = h;
+  if (sizeDirty || dpr !== lastDpr) {
+    sizeDirty = false;
+    lastDpr = dpr;
+    const w = Math.max(16, Math.floor(canvas.clientWidth * dpr));
+    const h = Math.max(16, Math.floor(canvas.clientHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
   }
-  return { w, h };
+  return { w: canvas.width, h: canvas.height };
 }
 
 /** Sample the audio engine into a render-ready frame (mono mix + per-channel data); silent if no source. */
@@ -101,11 +112,14 @@ let prevT = performance.now();
 let frames = 0;
 let fpsAvg = 60;
 
-/** Push the current preset list and FPS into the UI overlay. */
+/**
+ * Push the preset list and current preset into the UI overlay. Called when
+ * either changes (not on a timer): the playlist is edited, or the visualiser
+ * switches preset.
+ */
 function refreshUI(): void {
   if (!viz || !ui) return;
   ui.setPresetList(viz.presetNames, viz.currentIndex);
-  ui.setFps(fpsAvg);
 }
 
 /** Construct the Visualiser and UI on first frame and wire their callbacks together. */
@@ -156,6 +170,15 @@ function initApp(w: number, h: number): void {
         `⚠ ${name}: ${stages} shader failed to compile - using fallback`,
       );
     },
+    onEquationError: (name, errors) => {
+      const blocks = errors.map((e) => e.block).join(", ");
+      console.warn(`${name}: equation blocks failed to compile:`, errors);
+      ui!.notify(`⚠ ${name}: ${blocks} failed to compile - skipped`);
+    },
+    onLoadError: (name, message) => {
+      console.warn(`${name}: could not be loaded:`, message);
+      ui!.notify(`⚠ ${name} could not be loaded - skipped`);
+    },
   });
 
   // Bundle the froth texture so the "froth" preset's sampler_froth resolves on
@@ -203,18 +226,15 @@ function loop(): void {
   prevT = now;
   fpsAvg = fpsAvg * 0.95 + (1 / Math.max(dt, 1e-3)) * 0.05;
 
-  // While frozen, re-render the same state (dt 0, no audio) so the image holds
-  // and still survives canvas resizes, without advancing motion or reacting.
-  viz!.frame(
-    frozen ? SILENT_FRAME : buildAudioFrame(),
-    frozen ? 0 : dt,
-    fpsAvg,
-  );
+  // While frozen nothing is simulated: the last image is simply presented
+  // again (scaled to the canvas if it has been resized), so it truly holds.
+  if (frozen) viz!.redraw();
+  else viz!.frame(buildAudioFrame(), dt, fpsAvg);
 
   // keep the music seek bar tracking the current track's position
   ui?.setPlayback(queue.currentTime, queue.duration);
 
-  if ((frames++ & 31) === 0) refreshUI();
+  if ((frames++ & 31) === 0) ui?.setFps(fpsAvg);
 }
 
 /** Lazily create the AudioEngine (on first playback), applying the desired sensitivity. */

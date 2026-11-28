@@ -80,7 +80,7 @@ export default defineConfig({
         "src/render/Renderer.ts",
         "src/render/RenderTarget.ts",
         "src/render/WarpMesh.ts",
-        "src/shader/ShaderPass.ts",
+        "src/shader/PresetShaders.ts",
       ],
     },
   },

@@ -6,6 +6,9 @@
 
 import type { PresetEntry } from "./Visualiser.ts";
 import { fetchMilkFromUrl } from "./presetUrl.ts";
+import { mapBatches } from "../util/concurrency.ts";
+
+const FILE_CONCURRENCY = 8;
 
 /** Where ingested content and user feedback are delivered. */
 export interface IngestSink {
@@ -73,15 +76,25 @@ export async function routeFiles(
   const audio = files.filter((f) => f.type.startsWith("audio/"));
   const images = files.filter((f) => f.type.startsWith("image/"));
   if (milk.length) {
-    const entries: PresetEntry[] = await Promise.all(
-      milk.map(async (f) => ({
+    const entries: PresetEntry[] = [];
+    let failed = 0;
+    for await (const results of mapBatches(
+      milk,
+      FILE_CONCURRENCY,
+      async (f) => ({
         name: f.name.replace(/\.milk$/i, ""),
         source: await f.text(),
-      })),
-    );
-    sink.onAddPresets(entries);
+      }),
+    )) {
+      for (const result of results) {
+        if (result.status === "fulfilled") entries.push(result.value);
+        else failed++;
+      }
+    }
+    if (entries.length) sink.onAddPresets(entries);
     sink.notify(
-      `Added ${entries.length} preset${entries.length > 1 ? "s" : ""}`,
+      `Added ${entries.length} preset${entries.length === 1 ? "" : "s"}` +
+        (failed ? ` · ${failed} failed to read` : ""),
       2500,
     );
   }
@@ -89,21 +102,27 @@ export async function routeFiles(
     // bind each image as a user texture keyed by its base filename, so a
     // preset's sampler_<name> resolves to the matching drop (for example, pifano.jpg
     // → sampler_pifano). createImageBitmap decodes off the main thread.
-    // allSettled (not all) so one undecodable file doesn't drop the whole
-    // batch - the rest still load.
-    const results = await Promise.allSettled(
-      images.map(async (f) => ({
+    // Deliver each bounded batch before decoding more, retaining input order
+    // and allowing the remaining images to load when one cannot be decoded.
+    let loaded = 0;
+    let failed = 0;
+    for await (const results of mapBatches(
+      images,
+      FILE_CONCURRENCY,
+      async (f) => ({
         name: f.name.replace(/\.[^.]+$/, "").toLowerCase(),
         bitmap: await createImageBitmap(f),
-      })),
-    );
-    const decoded = results
-      .filter((r) => r.status === "fulfilled")
-      .map((r) => r.value);
-    if (decoded.length) sink.onAddImages(decoded);
-    const failed = results.length - decoded.length;
+      }),
+    )) {
+      const decoded = results
+        .filter((r) => r.status === "fulfilled")
+        .map((r) => r.value);
+      if (decoded.length) sink.onAddImages(decoded);
+      loaded += decoded.length;
+      failed += results.length - decoded.length;
+    }
     sink.notify(
-      `Loaded ${decoded.length} image${decoded.length === 1 ? "" : "s"}` +
+      `Loaded ${loaded} image${loaded === 1 ? "" : "s"}` +
         (failed ? ` · ${failed} failed to decode` : ""),
       2500,
     );
