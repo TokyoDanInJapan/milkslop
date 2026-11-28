@@ -71,26 +71,41 @@ export const VERTS_PER_BORDER = constants.borders.vertsPerBorder;
  * border ring. The original draws a 4-vertex triangle fan
  * `(i,i) (o,o) (o,-o) (i,-i)` four times, rotating it 90° between draws.
  * This returns the same fans pre-triangulated for a single TRIANGLES draw.
+ *
+ * @param innerRad - Clip-space radius of the ring's inner edge.
+ * @param outerRad - Clip-space radius of the ring's outer edge.
+ * @param into - Optional buffer to fill (and return) instead of allocating.
+ * @returns The positions.
  */
 export function borderPositions(
   innerRad: number,
   outerRad: number,
+  into?: Float32Array,
 ): Float32Array {
-  let quad: [number, number][] = [
-    [innerRad, innerRad],
-    [outerRad, outerRad],
-    [outerRad, -outerRad],
-    [innerRad, -innerRad],
-  ];
-  const fanIndices = [0, 1, 2, 0, 2, 3];
-  const out = new Float32Array(VERTS_PER_BORDER * 2);
+  const out = into ?? new Float32Array(VERTS_PER_BORDER * 2);
+  // the fan (i,i) (o,o) (o,-o) (i,-i), as two triangles: 0 1 2, 0 2 3
+  let ix = innerRad;
+  let iy = innerRad;
+  let ox = outerRad;
+  let oy = outerRad;
   let o = 0;
   for (let rot = 0; rot < 4; rot++) {
-    for (const i of fanIndices) {
-      out[o++] = quad[i]![0];
-      out[o++] = quad[i]![1];
-    }
-    quad = quad.map(([x, y]) => [-y, x]);
+    // corners 2 and 3 are corners 1 and 0 turned -90°: (x, y) → (y, -x)
+    out[o++] = ix;
+    out[o++] = iy;
+    out[o++] = ox;
+    out[o++] = oy;
+    out[o++] = oy;
+    out[o++] = -ox;
+    out[o++] = ix;
+    out[o++] = iy;
+    out[o++] = oy;
+    out[o++] = -ox;
+    out[o++] = iy;
+    out[o++] = -ix;
+    // rotate the fan 90° for the next side: (x, y) → (-y, x)
+    [ix, iy] = [-iy, ix];
+    [ox, oy] = [-oy, ox];
   }
   return out;
 }
@@ -118,6 +133,7 @@ export function darkenCenterVerts(aspectY: number): number[][] {
 export class Borders {
   private gl: WebGL2RenderingContext;
   private batch: ColourBatch;
+  private positions = new Float32Array(VERTS_PER_BORDER * 2);
 
   /** Set up the GL batch used to draw borders and the centre darken pass. */
   constructor(gl: WebGL2RenderingContext) {
@@ -129,7 +145,7 @@ export class Borders {
   render(p: BorderParams): void {
     for (const pass of borderPasses(p)) {
       if (pass.a <= 0.001) continue;
-      const pos = borderPositions(pass.innerRad, pass.outerRad);
+      const pos = borderPositions(pass.innerRad, pass.outerRad, this.positions);
       const buf = this.batch.buffer;
       for (let i = 0; i < VERTS_PER_BORDER; i++) {
         const v = i * FLOATS_PER_VERT;
@@ -159,5 +175,10 @@ export class Borders {
       buf[o + 5] = a!;
     }
     this.batch.draw(this.gl.TRIANGLE_FAN, verts.length, false);
+  }
+
+  /** Delete the GL resources. */
+  dispose(): void {
+    this.batch.dispose();
   }
 }

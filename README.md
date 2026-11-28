@@ -13,6 +13,7 @@ npm test
 npm run build
 npm run lint
 npm run smoke
+npm run check-shaders
 ```
 
 ## Usage
@@ -70,7 +71,7 @@ The first 12 are from [MilkDrop original](https://github.com/projectM-visualizer
 
 All global values live in [`config.yaml`](config.yaml), loaded at build time (via a small Vite YAML plugin) and exposed through `src/config.ts`. It has two sections:
 
-- **`tunables`** - values safe to change: preset cycle/blend timing, hard-cut thresholds, warp mesh density, shuffle.
+- **`tunables`** - values safe to change: preset cycle/blend timing, hard-cut thresholds, warp mesh density, shuffle, and the internal render resolution budget (`maxRenderPixels`).
 - **`constants`** - faithful 1:1 transcriptions of MilkDrop internals plus a few structural invariants, each annotated with its source provenance. These match the original C++ and are not tuning knobs.
 
 Edit `config.yaml` and rebuild. The dev server hot-reloads it. Every named constant exported across `src/` reads from this file.
@@ -94,6 +95,13 @@ feedback pipeline into a ping-pong pair of textures (`FrameBuffers` VS0/VS1):
 per-frame/per-pixel equations → motion vectors → warp blit with decay → blur →
 shapes/waves/waveform/borders → composite. `config.yaml` supplies tunables and
 engine constants throughout.
+
+A few things keep that pipeline cheap. Only the blur levels a preset's shaders
+sample are generated. The next preset is parsed, compiled and transpiled a
+moment after each switch, and its shaders compile in the background, so the
+transition frame only links ready programs. Linked programs are shared between
+the two slots and kept for reuse. The preset renders at an internal resolution
+capped by `maxRenderPixels` and is scaled to the canvas.
 
 ```mermaid
 flowchart TD
@@ -146,15 +154,18 @@ src/
   audio/      AudioEngine (Web Audio capture) + SoundAnalyser (bass/mid/treb).
   shader/     HLSL→GLSL transpiler (transpile.ts), the MilkDrop shader
               environment/prologue (environment.ts), shared uniform binding
-              (bindUniforms.ts), and the composite ShaderPass.
+              (bindUniforms.ts: a per-program binding plan), and
+              PresetShaders.ts (memoised transpilation plus the shared,
+              reference-counted cache of linked preset programs).
   render/     warp.ts (pure warp-mesh maths, unit-tested), FrameBuffers
               (VS0/VS1 ping-pong feedback), WarpMesh (with optional warp
               shader), MotionVectors (reverse-propagated mv_* line grid),
               BlurPasses, Waveform, Borders (ob_*/ib_* into the feedback),
               Composite, CustomShapes, CustomWaves, ColourBatch (shared
               coloured-primitive drawer), NoiseTextures, RenderTarget,
-              Present (crossfade), gl.ts helpers, and Renderer (renders one
-              preset's frame into an output texture).
+              Present (crossfade), gl.ts helpers (Program, FullscreenQuad),
+              PreparedPreset (the GL-free parse/compile/transpile step), and
+              Renderer (renders one preset's frame into an output texture).
   app/        Visualiser (playlist, cycling, hard cuts, dual-preset blend),
               ui.ts (toolbar, title overlay, drag-and-drop), presetUrl.ts
               (load presets from a web URL / GitHub folder), main.ts entry
@@ -190,7 +201,12 @@ the parts where correctness is subtle and regressions are easy to miss:
 | Blend easing     | `blend.test.ts`                    | cosine interpolation curve                                                                    |
 | Preset URL load  | `preseturl.test.ts`                | GitHub folder/blob + raw URL classification, bounded-concurrency map, fetch + cap             |
 
-The headless-Chrome scripts under `scripts/` exercise the GPU-bound code: framebuffers, shader passes, the render loop and the UI. `npm run smoke` checks that the pipeline produces a non-trivial frame with no console errors.
+The headless-Chrome scripts under `scripts/` exercise the GPU-bound code: framebuffers, shader passes, the render loop and the UI. CI runs both.
+
+- `npm run smoke` starts its own dev server and drives the real app. It checks that every bundled preset renders a non-trivial frame through real crossfades (including an interrupted one), that the canvas survives a resize, and that freeze holds the image. A console error fails the run. So does any preset falling back because a shader or equation block did not compile.
+- `npm run check-shaders` compiles and links every preset shader in a real WebGL2 context, against the vertex shaders the app uses. It exits non-zero on any failure.
+
+The scripts use an installed Google Chrome, or the browser at `$CHROME_PATH`, or Playwright's Chromium (`npx playwright install chromium`).
 
 Two feature-covering preset sets back the GPU/integration checks, both keyed off
 one shared feature detector (`scripts/preset-features.mjs`):
@@ -207,7 +223,8 @@ one shared feature detector (`scripts/preset-features.mjs`):
   with the headless scripts.
 
 See each directory's `MANIFEST.md` for the preset→feature mapping. Shader-check
-any preset directory with `node scripts/check-shaders.mjs [dir]`.
+any preset directory with `node scripts/check-shaders.mjs [dir]`. With no
+directory it checks the bundled presets and the generated set.
 
 ## Licence
 

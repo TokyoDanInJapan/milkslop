@@ -97,6 +97,10 @@ const KITCHEN_COMP = [
   "  ret += tex2D(sampler_fw_main, uv2).xyz*0.001;",
   "  ret += tex2D(sampler_pc_main, uv2).xyz*0.001;",
   "  ret += tex2D(sampler_mytex, uv2).xyz*0.001;",
+  // explicit-lod / bias sampling: coords and lod packed into one float4
+  "  ret += tex2Dlod(sampler_main, float4(uv2,0,1)).xyz*0.001;",
+  "  ret += tex2Dbias(sampler_blur1, float4(uv2,0,0.5)).xyz*0.001;",
+  "  // a brace in a comment } must not end the body",
   "  ret += (rand_frame.xyz + rand_preset.xyz)*0.001;",
   "  ret += _qa.xyz*0.001;",
   "  ret += roam_cos.xyz*0.001;",

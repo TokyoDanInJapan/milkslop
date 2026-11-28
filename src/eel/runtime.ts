@@ -50,67 +50,95 @@ const eelOr = (a: number, b: number): number => Number(toInt64(a) | toInt64(b));
 const eelAnd = (a: number, b: number): number =>
   Number(toInt64(a) & toInt64(b));
 
-/** Apply an arithmetic/bitwise operator (shared by binary and compound assign). */
-function applyArith(op: AssignOp | BinaryOp, a: number, b: number): number {
+/** A two-operand scalar operation. */
+type BinFn = (a: number, b: number) => number;
+
+/**
+ * The arithmetic/bitwise operation behind a binary or compound-assign operator.
+ *
+ * @remarks
+ * Resolved once at compile time. Each compiled node then calls the operation
+ * directly, rather than re-dispatching on the operator string every time it
+ * runs (per-pixel code evaluates each node ~1.8k times a frame).
+ */
+function arithFn(op: AssignOp | BinaryOp): BinFn {
   switch (op) {
     case "+":
     case "+=":
-      return a + b;
+      return (a, b) => a + b;
     case "-":
     case "-=":
-      return a - b;
+      return (a, b) => a - b;
     case "*":
     case "*=":
-      return a * b;
+      return (a, b) => a * b;
     case "/":
     case "/=":
-      return a / b;
+      return (a, b) => a / b;
     case "%":
     case "%=":
-      return eelMod(a, b);
+      return eelMod;
     case "^":
     case "^=":
-      return Math.pow(a, b);
+      return Math.pow;
     case "|":
     case "|=":
-      return eelOr(a, b);
+      return eelOr;
     case "&":
     case "&=":
-      return eelAnd(a, b);
+      return eelAnd;
     default:
       throw new Error(`not an arithmetic op: ${op}`);
   }
 }
 
-/** Apply a comparison operator, returning 1/0 (`==`/`!=` use {@link CLOSEFACT}). */
-function applyCompare(op: BinaryOp, a: number, b: number): number {
+/**
+ * Compile a binary operator node to a closure specialised for its operator
+ * (`==`/`!=` use {@link CLOSEFACT}; comparisons yield 1/0). Operands are always
+ * evaluated left then right.
+ */
+function binaryNode(op: BinaryOp, l: CNode, r: CNode): CNode {
   switch (op) {
+    case "+":
+      return () => l() + r();
+    case "-":
+      return () => l() - r();
+    case "*":
+      return () => l() * r();
+    case "/":
+      return () => l() / r();
+    case "%":
+      return () => eelMod(l(), r());
+    case "^":
+      return () => Math.pow(l(), r());
+    case "|":
+      return () => eelOr(l(), r());
+    case "&":
+      return () => eelAnd(l(), r());
     case "==":
-      return Math.abs(a - b) <= CLOSEFACT ? 1 : 0;
+      return () => (Math.abs(l() - r()) <= CLOSEFACT ? 1 : 0);
     case "!=":
-      return Math.abs(a - b) > CLOSEFACT ? 1 : 0;
+      return () => (Math.abs(l() - r()) > CLOSEFACT ? 1 : 0);
     case "<":
-      return a < b ? 1 : 0;
+      return () => (l() < r() ? 1 : 0);
     case ">":
-      return a > b ? 1 : 0;
+      return () => (l() > r() ? 1 : 0);
     case "<=":
-      return a <= b ? 1 : 0;
+      return () => (l() <= r() ? 1 : 0);
     case ">=":
-      return a >= b ? 1 : 0;
-    default:
-      throw new Error(`not a compare op: ${op}`);
+      return () => (l() >= r() ? 1 : 0);
   }
 }
 
-/** Apply a prefix unary operator (`!` uses {@link CLOSEFACT} truthiness). */
-function applyUnary(op: UnaryOp, x: number): number {
+/** Compile a prefix unary operator node (`!` uses {@link CLOSEFACT} truthiness). */
+function unaryNode(op: UnaryOp, x: CNode): CNode {
   switch (op) {
     case "-":
-      return -x;
+      return () => -x();
     case "+":
       return x;
     case "!":
-      return truthy(x) ? 0 : 1;
+      return () => (truthy(x()) ? 0 : 1);
   }
 }
 
@@ -138,6 +166,8 @@ export class EelContext {
   readonly mega: Megabuf;
   /** Cross-preset globals (`gmegabuf` + `reg00`..`reg99`). */
   readonly globals: Globals;
+  /** Compiled nodes known to be constant, with their value (for folding). */
+  private constants = new WeakMap<CNode, number>();
 
   /**
    * @param globals - Shared globals. Defaults to a fresh isolated instance.
@@ -179,36 +209,38 @@ export class EelContext {
     };
   }
 
+  /**
+   * A closure returning the constant `v`, remembered as constant so operators
+   * and pure functions over constants fold at compile time.
+   */
+  private constant(v: number): CNode {
+    const fn = (): number => v;
+    this.constants.set(fn, v);
+    return fn;
+  }
+
+  /** Fold `fn` to a constant when every operand it reads is one. */
+  private fold(fn: CNode, ...operands: CNode[]): CNode {
+    for (const o of operands) if (!this.constants.has(o)) return fn;
+    return this.constant(fn());
+  }
+
   private compileNode(node: Node): CNode {
     switch (node.kind) {
-      case "num": {
-        const v = node.value;
-        return () => v;
-      }
+      case "num":
+        return this.constant(node.value);
       case "var": {
         const lv = this.resolveVar(node.name);
         return lv.load;
       }
       case "unary": {
-        const op = node.op;
         const operand = this.compileNode(node.operand);
-        return () => applyUnary(op, operand());
+        return this.fold(unaryNode(node.op, operand), operand);
       }
       case "binary": {
-        const op = node.op;
         const l = this.compileNode(node.left);
         const r = this.compileNode(node.right);
-        if (
-          op === "==" ||
-          op === "!=" ||
-          op === "<" ||
-          op === ">" ||
-          op === "<=" ||
-          op === ">="
-        ) {
-          return () => applyCompare(op, l(), r());
-        }
-        return () => applyArith(op, l(), r());
+        return this.fold(binaryNode(node.op, l, r), l, r);
       }
       case "logical": {
         const l = this.compileNode(node.left);
@@ -255,7 +287,8 @@ export class EelContext {
       const lv = this.resolveVar(target.name);
       if (op === "=") return () => lv.store(val());
       const { load, store } = lv;
-      return () => store(applyArith(op, load(), val()));
+      const f = arithFn(op);
+      return () => store(f(load(), val()));
     }
 
     // Target: megabuf(i) / gmegabuf(i).
@@ -265,9 +298,10 @@ export class EelContext {
       if (op === "=") {
         return () => buf.set(addr(), val());
       }
+      const f = arithFn(op);
       return () => {
         const a = addr();
-        return buf.set(a, applyArith(op, buf.get(a), val()));
+        return buf.set(a, f(buf.get(a), val()));
       };
     }
 
@@ -279,9 +313,10 @@ export class EelContext {
       if (op === "=") {
         return () => mega.set(base() + off(), val());
       }
+      const f = arithFn(op);
       return () => {
         const a = base() + off();
-        return mega.set(a, applyArith(op, mega.get(a), val()));
+        return mega.set(a, f(mega.get(a), val()));
       };
     }
 
@@ -315,9 +350,15 @@ export class EelContext {
       case "loop": {
         arity(2);
         const [count, body] = args as [CNode, CNode];
+        const g = this.globals;
         return () => {
           let n = Math.floor(count());
           if (n > MAX_LOOP) n = MAX_LOOP;
+          // Draw the iterations from the shared frame budget up front. Nested
+          // loops draw from the same pool, so their product cannot run away.
+          if (n > g.loopBudget) n = g.loopBudget;
+          if (!(n > 0)) return 0;
+          g.loopBudget -= n;
           let v = 0;
           for (let i = 0; i < n; i++) v = body();
           return v;
@@ -326,12 +367,13 @@ export class EelContext {
       case "while": {
         arity(1);
         const body = args[0]!;
+        const g = this.globals;
         return () => {
           let v = 0;
           let guard = MAX_LOOP;
           do {
             v = body();
-          } while (truthy(v) && --guard > 0);
+          } while (truthy(v) && --guard > 0 && --g.loopBudget > 0);
           return v;
         };
       }
@@ -403,7 +445,7 @@ export class EelContext {
     if (u) {
       arity(1);
       const a = args[0]!;
-      return () => u(a());
+      return this.fold(() => u(a()), a);
     }
 
     // --- eager binary maths ---
@@ -411,7 +453,7 @@ export class EelContext {
     if (b) {
       arity(2);
       const [x, y] = args as [CNode, CNode];
-      return () => b(x(), y());
+      return this.fold(() => b(x(), y()), x, y);
     }
 
     throw new SyntaxError(`Unknown function '${name}'`);

@@ -26,7 +26,27 @@ export class SoundAnalyser {
   private att = [1, 1, 1];
   private readonly imm = [0, 0, 0];
 
-  /** Update from a mono/averaged spectrum (magnitudes 0..1). */
+  // reused result (see update)
+  private readonly bands: Bands = {
+    bass: 0,
+    mid: 0,
+    treb: 0,
+    bassAtt: 0,
+    midAtt: 0,
+    trebAtt: 0,
+  };
+
+  /**
+   * Update from a mono/averaged spectrum (magnitudes 0..1).
+   *
+   * @remarks
+   * Returns a **reused** object, refreshed on each call - it runs every frame.
+   * Copy the fields if they must outlive the next update.
+   *
+   * @param spectrum - Frequency magnitudes, 0..1.
+   * @param dt - Seconds since the previous update.
+   * @returns The bands for this frame.
+   */
   update(spectrum: Float32Array, dt: number): Bands {
     const n = spectrum.length;
     // band edges roughly matching MilkDrop's bass/mid/treb split
@@ -46,23 +66,21 @@ export class SoundAnalyser {
     // adapt the long-term average towards the immediate value (slow)
     const avgK = 1 - Math.exp(-dt / constants.audio.avgTimeConstant);
     const attK = 1 - Math.exp(-dt / constants.audio.attTimeConstant);
-    const out: number[] = [0, 0, 0];
-    const attOut: number[] = [0, 0, 0];
-    for (let i = 0; i < 3; i++) {
-      this.avg[i] = this.avg[i]! + (this.imm[i]! - this.avg[i]!) * avgK;
-      const norm = this.avg[i]! > 1e-4 ? this.imm[i]! / this.avg[i]! : 0;
-      out[i] = norm;
-      this.att[i] = this.att[i]! + (norm - this.att[i]!) * attK;
-      attOut[i] = this.att[i]!;
-    }
+    const out = this.bands;
+    out.bass = this.step(0, avgK, attK);
+    out.bassAtt = this.att[0]!;
+    out.mid = this.step(1, avgK, attK);
+    out.midAtt = this.att[1]!;
+    out.treb = this.step(2, avgK, attK);
+    out.trebAtt = this.att[2]!;
+    return out;
+  }
 
-    return {
-      bass: out[0]!,
-      mid: out[1]!,
-      treb: out[2]!,
-      bassAtt: attOut[0]!,
-      midAtt: attOut[1]!,
-      trebAtt: attOut[2]!,
-    };
+  /** Advance band `i`'s averages; returns its normalised immediate value. */
+  private step(i: number, avgK: number, attK: number): number {
+    this.avg[i] = this.avg[i]! + (this.imm[i]! - this.avg[i]!) * avgK;
+    const norm = this.avg[i] > 1e-4 ? this.imm[i]! / this.avg[i] : 0;
+    this.att[i] = this.att[i]! + (norm - this.att[i]!) * attK;
+    return norm;
   }
 }

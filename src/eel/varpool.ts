@@ -82,7 +82,10 @@ export class VarPool {
    * @param value - Value to store.
    */
   set(name: string, value: number): void {
-    this.buf[this.index(name)] = value;
+    // Resolve the slot first: `index` may grow the pool and reassign `buf`, and
+    // `this.buf[this.index(name)]` would capture the old array before it does.
+    const idx = this.index(name);
+    this.buf[idx] = value;
   }
 
   /**

@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   bindShaderUniforms,
+  ShaderBinding,
   type ShaderFrameState,
 } from "../src/shader/bindUniforms.ts";
 
@@ -74,7 +75,6 @@ function makeState(): ShaderFrameState {
     blur1: { tex: "blur1" },
     blur2: { tex: "blur2" },
     blur3: { tex: "blur3" },
-    noise: null,
   };
 }
 
@@ -198,12 +198,80 @@ describe("bindShaderUniforms", () => {
     const s = makeState();
     const pifano = { tex: "pifano" } as unknown as WebGLTexture;
     const white = { tex: "white" } as unknown as WebGLTexture;
-    s.userSamplers = ["sampler_pifano", "sampler_missing"];
     s.userTextures = new Map([["pifano", pifano]]);
     s.whiteTex = white;
-    bindShaderUniforms(gl, makeLocFn(locs), s);
+    bindShaderUniforms(gl, makeLocFn(locs), s, [
+      "sampler_pifano",
+      "sampler_missing",
+    ]);
     const binds = callsFor(calls, "bindTexture").map((c) => c.args[1]);
     expect(binds).toContain(pifano);
     expect(binds).toContain(white);
+  });
+});
+
+describe("ShaderBinding", () => {
+  it("makes no uniform call for a uniform the program does not use", () => {
+    const { gl, calls } = makeFakeGl();
+    const locs = new Map<string, object>();
+    // only `time` and `q3` are active
+    const active = new Set(["time", "q3", "sampler_main"]);
+    const u = (name: string): WebGLUniformLocation | null => {
+      if (!active.has(name)) return null;
+      let loc = locs.get(name);
+      if (!loc) locs.set(name, (loc = { name }));
+      return loc;
+    };
+    new ShaderBinding(gl, u).bind(makeState());
+    expect(callsFor(calls, "uniform1f").map((c) => c.args[0])).toEqual([
+      locs.get("time"),
+      locs.get("q3"),
+    ]);
+    expect(callsFor(calls, "uniform4f")).toHaveLength(0);
+    expect(callsFor(calls, "uniform3fv")).toHaveLength(0);
+  });
+
+  it("reports the highest blur level the shader samples", () => {
+    const { gl } = makeFakeGl();
+    const only = (names: string[]) => {
+      const set = new Set(names);
+      return (name: string): WebGLUniformLocation | null =>
+        set.has(name) ? { name } : null;
+    };
+    expect(new ShaderBinding(gl, only(["sampler_main"])).blurLevels).toBe(0);
+    expect(new ShaderBinding(gl, only(["sampler_blur1"])).blurLevels).toBe(1);
+    expect(
+      new ShaderBinding(gl, only(["sampler_main", "sampler_blur3"])).blurLevels,
+    ).toBe(3);
+  });
+
+  it("assigns sampler units once, then only rebinds textures", () => {
+    const { gl, calls } = makeFakeGl();
+    const locs = new Map<string, object>();
+    const binding = new ShaderBinding(gl, makeLocFn(locs));
+    const s = makeState();
+    binding.bind(s);
+    const first = callsFor(calls, "uniform1i").length;
+    expect(first).toBe(8);
+    binding.bind(s);
+    expect(callsFor(calls, "uniform1i").length).toBe(first);
+    expect(callsFor(calls, "bindTexture").length).toBe(16);
+  });
+
+  it("resets the sampler object on every unit it uses, including to null", () => {
+    // sampler_pc_main alone lands on unit 0 with a nearest/clamp sampler
+    // object. A later shader using unit 0 for sampler_main must clear it.
+    const { gl, calls } = makeFakeGl();
+    const only = (names: string[]) => {
+      const set = new Set(names);
+      return (name: string): WebGLUniformLocation | null =>
+        set.has(name) ? { name } : null;
+    };
+    new ShaderBinding(gl, only(["sampler_pc_main"])).bind(makeState());
+    new ShaderBinding(gl, only(["sampler_main"])).bind(makeState());
+    const samplers = callsFor(calls, "bindSampler");
+    expect(samplers.map((c) => c.args[0])).toEqual([0, 0]);
+    expect(samplers[0]!.args[1]).not.toBeNull();
+    expect(samplers[1]!.args[1]).toBeNull();
   });
 });

@@ -18,15 +18,60 @@
  * The exported factory uploads them as RGBA8 textures with mipmaps.
  */
 
-/** The six noise textures bound to the MilkDrop noise samplers. */
-export interface NoiseTextures {
-  noiseLQ: WebGLTexture; // 256×256, zoom 1
-  noiseMQ: WebGLTexture; // 256×256, zoom 4
-  noiseHQ: WebGLTexture; // 256×256, zoom 8
-  noiseLQLite: WebGLTexture; // 32×32, zoom 1
-  noiseVolLQ: WebGLTexture; // 32³, zoom 1
-  noiseVolHQ: WebGLTexture; // 32³, zoom 4
+import { constants } from "../config.ts";
+
+/** Describes one of the engine's noise textures (see {@link NOISE_SPECS}). */
+export interface NoiseSpec {
+  /** Sampler uniform name, for example `sampler_noise_lq`. */
+  sampler: string;
+  /** Name of its `(size, size, 1/size, 1/size)` uniform. */
+  texsize: string;
+  /** Edge length in texels. */
+  size: number;
+  /** Feature scale (1 = per-texel noise, larger = smoother). */
+  zoom: number;
+  /** Whether this is a 3D (volume) texture. */
+  volume: boolean;
 }
+
+const N = constants.noise;
+
+/**
+ * The six MilkDrop noise textures - the single description that texture
+ * creation, shader declarations and uniform binding all derive from.
+ */
+export const NOISE_SPECS: readonly NoiseSpec[] = [
+  noiseSpec("noise_lq", N.size2D, N.zoom2D[0]!, false),
+  noiseSpec("noise_mq", N.size2D, N.zoom2D[1]!, false),
+  noiseSpec("noise_hq", N.size2D, N.zoom2D[2]!, false),
+  noiseSpec("noise_lq_lite", N.sizeLite, N.zoom2D[0]!, false),
+  noiseSpec("noisevol_lq", N.size3D, N.zoom3D[0]!, true),
+  noiseSpec("noisevol_hq", N.size3D, N.zoom3D[1]!, true),
+];
+
+function noiseSpec(
+  name: string,
+  size: number,
+  zoom: number,
+  volume: boolean,
+): NoiseSpec {
+  return {
+    sampler: `sampler_${name}`,
+    texsize: `texsize_${name}`,
+    size,
+    zoom,
+    volume,
+  };
+}
+
+/** A created noise texture together with its description. */
+export interface NoiseTexture extends NoiseSpec {
+  /** The GL texture. */
+  texture: WebGLTexture;
+}
+
+/** The created noise textures, in {@link NOISE_SPECS} order. */
+export type NoiseTextures = readonly NoiseTexture[];
 
 /**
  * Cubic interpolation through four samples, 1:1 with `fCubicInterpolate`
@@ -70,7 +115,7 @@ export function generateNoise2D(
   rand: Rand = Math.random,
 ): Uint8Array {
   const data = new Uint8Array(size * size * 4);
-  const range = zoom > 1 ? 216 : 256;
+  const range = zoom > 1 ? N.rangeZoomed : N.rangePlain;
   for (let i = 0; i < data.length; i++) data[i] = randByte(rand, range);
   if (zoom <= 1) return data;
 
@@ -135,7 +180,7 @@ export function generateNoise3D(
   rand: Rand = Math.random,
 ): Uint8Array {
   const data = new Uint8Array(size * size * size * 4);
-  const range = zoom > 1 ? 216 : 256;
+  const range = zoom > 1 ? N.rangeZoomed : N.rangePlain;
   for (let i = 0; i < data.length; i++) data[i] = randByte(rand, range);
   if (zoom <= 1) return data;
 
@@ -228,14 +273,20 @@ export function generateNoise3D(
  * @returns The created {@link NoiseTextures}.
  */
 export function createNoiseTextures(gl: WebGL2RenderingContext): NoiseTextures {
-  return {
-    noiseLQ: upload2D(gl, 256, generateNoise2D(256, 1)),
-    noiseMQ: upload2D(gl, 256, generateNoise2D(256, 4)),
-    noiseHQ: upload2D(gl, 256, generateNoise2D(256, 8)),
-    noiseLQLite: upload2D(gl, 32, generateNoise2D(32, 1)),
-    noiseVolLQ: upload3D(gl, 32, generateNoise3D(32, 1)),
-    noiseVolHQ: upload3D(gl, 32, generateNoise3D(32, 4)),
-  };
+  return NOISE_SPECS.map((spec) => ({
+    ...spec,
+    texture: spec.volume
+      ? upload3D(gl, spec.size, generateNoise3D(spec.size, spec.zoom))
+      : upload2D(gl, spec.size, generateNoise2D(spec.size, spec.zoom)),
+  }));
+}
+
+/** Delete textures made by {@link createNoiseTextures}. */
+export function disposeNoiseTextures(
+  gl: WebGL2RenderingContext,
+  noise: NoiseTextures,
+): void {
+  for (const n of noise) gl.deleteTexture(n.texture);
 }
 
 function upload2D(

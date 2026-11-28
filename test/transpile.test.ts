@@ -49,7 +49,27 @@ describe("HLSL → GLSL transpile", () => {
       "shader_body { ret = tex2D(sampler_main, uv).xyz + tex2Dlod(sampler_blur1, float4(uv,0,0)).xyz; }",
     );
     expect(r.body).toContain("tex2D(sampler_main, uv)");
-    expect(r.body).toContain("textureLod(sampler_blur1, vec4(uv,0.0,0.0))");
+    // HLSL packs coords + lod into one float4: a prologue helper unpacks it
+    expect(r.body).toContain("_tex2Dlod(sampler_blur1, vec4(uv,0.0,0.0))");
+    expect(r.body).not.toMatch(/\btextureLod\s*\(/);
+  });
+
+  it("routes tex2Dlod / tex2Dbias through packed-argument helpers", () => {
+    const r = transpile(
+      "shader_body { float lod = 1; ret = tex2Dlod(sampler_main, float4(uv,0,lod++) // coords\n).xyz; ret *= tex2Dbias(sampler_main, float4(uv,0,1.5)).x; }",
+    );
+    // the argument appears once, so a side effect runs once
+    expect(r.body.match(/lod\+\+/g)).toHaveLength(1);
+    // a line comment inside the call keeps its newline
+    expect(r.body).toMatch(/\/\/ coords\n/);
+    expect(r.body).toContain("_tex2Dbias(sampler_main, vec4(uv,0.0,1.5)).x");
+    const full = buildFragmentShader(r, "comp");
+    expect(full).toContain(
+      "vec4 _tex2Dlod(sampler2D s, vec4 t){ return textureLod(s, t.xy, t.w); }",
+    );
+    expect(full).toContain(
+      "vec4 _tex2Dbias(sampler2D s, vec4 t){ return texture(s, t.xy, t.w); }",
+    );
   });
 
   it("float-ifies bare integer literals but preserves identifiers/swizzles", () => {

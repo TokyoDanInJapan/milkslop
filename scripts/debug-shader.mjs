@@ -3,7 +3,7 @@
  * Usage: npx tsx scripts/debug-shader.mjs "<preset name substring>" <warp|comp> [contextLines] [presets-dir]
  * (corpus default: test/presets if present, else the committed test/presets-gen)
  */
-import { chromium } from "playwright";
+import { launchBrowser } from "./browser.mjs";
 import { readFileSync, readdirSync } from "fs";
 import { resolve, dirname } from "path";
 import { fileURLToPath } from "url";
@@ -42,15 +42,7 @@ if (!code) {
 const r = transpile(code);
 const glsl = buildFragmentShader(r, kind);
 
-const browser = await chromium.launch({
-  channel: "chrome",
-  args: [
-    "--use-gl=angle",
-    "--use-angle=swiftshader",
-    "--ignore-gpu-blocklist",
-    "--enable-unsafe-swiftshader",
-  ],
-});
+const browser = await launchBrowser();
 const page = await browser.newPage();
 await page.setContent(`<canvas id="c"></canvas>`);
 const log = await page.evaluate((glsl) => {

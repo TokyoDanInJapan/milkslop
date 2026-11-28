@@ -22,6 +22,8 @@ export interface Tunables {
   hardCutHalflife: number;
   meshGridX: number;
   meshGridY: number;
+  /** Upper bound on the internal render resolution, in pixels (w × h). */
+  maxRenderPixels: number;
 }
 
 /** Faithful-port engine constants and structural invariants. */
@@ -87,7 +89,15 @@ export interface Config {
  * Leaf type expected at a config path: a primitive, an array of numbers, or
  * an array of `[base, amp, freq, phase]` rows.
  */
-type LeafSpec = "number" | "boolean" | "number[]" | "vec4[]";
+type LeafSpec =
+  | "number"
+  | "positive number"
+  | "positive integer"
+  | "boolean"
+  | "number[8]"
+  | "positive integer[3]"
+  | "positive integer[2]"
+  | "vec4[4]";
 /** Expected shape of a config subtree: nested groups with typed leaves. */
 interface GroupSpec {
   [key: string]: LeafSpec | GroupSpec;
@@ -96,62 +106,67 @@ interface GroupSpec {
 /** Expected shape of the whole file - mirrors {@link Config}. */
 const CONFIG_SPEC: GroupSpec = {
   tunables: {
-    timeBetweenPresets: "number",
-    fastModeInterval: "number",
+    timeBetweenPresets: "positive number",
+    fastModeInterval: "positive number",
+    // 0 is meaningful: switch presets instantly, with no crossfade
     blendDuration: "number",
     shuffle: "boolean",
     hardCutsEnabled: "boolean",
     hardCutLoudness: "number",
-    hardCutHalflife: "number",
-    meshGridX: "number",
-    meshGridY: "number",
+    hardCutHalflife: "positive number",
+    meshGridX: "positive integer",
+    meshGridY: "positive integer",
+    maxRenderPixels: "positive integer",
   },
   constants: {
     eel: {
-      closefact: "number",
-      maxLoop: "number",
-      megabufBlock: "number",
-      megabufMaxBlocks: "number",
-      numQVars: "number",
-      numTVars: "number",
+      closefact: "positive number",
+      maxLoop: "positive integer",
+      megabufBlock: "positive integer",
+      megabufMaxBlocks: "positive integer",
+      numQVars: "positive integer",
+      numTVars: "positive integer",
     },
     preset: {
-      maxCustomWaves: "number",
-      maxCustomShapes: "number",
+      maxCustomWaves: "positive integer",
+      maxCustomShapes: "positive integer",
       defaultRating: "number",
-      maxShapeInstances: "number",
+      maxShapeInstances: "positive integer",
     },
     audio: {
-      waveSamples: "number",
+      waveSamples: "positive integer",
       bassEdge: "number",
       midEdge: "number",
-      avgTimeConstant: "number",
-      attTimeConstant: "number",
+      avgTimeConstant: "positive number",
+      attTimeConstant: "positive number",
     },
-    warp: { coefficients: "vec4[]" },
+    warp: { coefficients: "vec4[4]" },
     blur: {
-      kernel: "number[]",
-      minDistance: "number",
+      kernel: "number[8]",
+      minDistance: "positive number",
       edgeDarkenScale: "number",
     },
-    waveform: { numSamples: "number" },
-    motionVectors: { maxX: "number", maxY: "number" },
+    waveform: { numSamples: "positive integer" },
+    motionVectors: { maxX: "positive integer", maxY: "positive integer" },
     borders: {
-      vertsPerBorder: "number",
-      darkenCenterHalfSize: "number",
+      vertsPerBorder: "positive integer",
+      darkenCenterHalfSize: "positive number",
       darkenCenterAlpha: "number",
     },
     noise: {
-      size2D: "number",
-      sizeLite: "number",
-      size3D: "number",
-      zoom2D: "number[]",
-      zoom3D: "number[]",
-      rangeZoomed: "number",
-      rangePlain: "number",
+      size2D: "positive integer",
+      sizeLite: "positive integer",
+      size3D: "positive integer",
+      zoom2D: "positive integer[3]",
+      zoom3D: "positive integer[2]",
+      rangeZoomed: "positive integer",
+      rangePlain: "positive integer",
     },
     hardCut: { decayConstant: "number" },
-    layout: { floatsPerVert: "number", texFloatsPerVert: "number" },
+    layout: {
+      floatsPerVert: "positive integer",
+      texFloatsPerVert: "positive integer",
+    },
   },
 };
 
@@ -162,29 +177,66 @@ function checkShape(
   path: string,
   errors: string[],
 ): void {
-  if (spec === "number" || spec === "boolean") {
-    if (typeof value !== spec) errors.push(`${path}: expected ${spec}`);
+  if (spec === "boolean") {
+    if (typeof value !== "boolean") errors.push(`${path}: expected boolean`);
     return;
   }
-  if (spec === "number[]") {
-    if (!Array.isArray(value) || value.some((v) => typeof v !== "number"))
-      errors.push(`${path}: expected an array of numbers`);
-    return;
-  }
-  if (spec === "vec4[]") {
-    if (
-      !Array.isArray(value) ||
-      value.some(
-        (row) =>
-          !Array.isArray(row) ||
-          row.length !== 4 ||
-          row.some((v) => typeof v !== "number"),
-      )
+  if (
+    spec === "number" ||
+    spec === "positive number" ||
+    spec === "positive integer"
+  ) {
+    if (typeof value !== "number") errors.push(`${path}: expected number`);
+    else if (!Number.isFinite(value))
+      errors.push(`${path}: expected a finite number`);
+    else if (
+      (spec !== "number" && value <= 0) ||
+      (spec === "positive integer" && !Number.isSafeInteger(value))
     )
-      errors.push(`${path}: expected an array of [base, amp, freq, phase]`);
+      errors.push(`${path}: expected a ${spec}`);
     return;
   }
-  if (typeof value !== "object" || value === null) {
+  if (
+    spec === "number[8]" ||
+    spec === "positive integer[3]" ||
+    spec === "positive integer[2]"
+  ) {
+    const length =
+      spec === "number[8]" ? 8 : spec === "positive integer[3]" ? 3 : 2;
+    if (!Array.isArray(value)) {
+      errors.push(`${path}: expected an array of length ${length}`);
+      return;
+    }
+    if (value.length !== length)
+      errors.push(`${path}: expected an array of length ${length}`);
+    for (let i = 0; i < value.length; i++)
+      checkShape(
+        value[i],
+        spec === "number[8]" ? "number" : "positive integer",
+        `${path}[${i}]`,
+        errors,
+      );
+    return;
+  }
+  if (spec === "vec4[4]") {
+    if (!Array.isArray(value) || value.length !== 4) {
+      errors.push(
+        `${path}: expected an array of [base, amp, freq, phase] with 4 rows`,
+      );
+    }
+    if (!Array.isArray(value)) return;
+    for (let i = 0; i < value.length; i++) {
+      const row: unknown = value[i];
+      if (!Array.isArray(row) || row.length !== 4) {
+        errors.push(`${path}[${i}]: expected a row of length 4`);
+      }
+      if (!Array.isArray(row)) continue;
+      for (let j = 0; j < row.length; j++)
+        checkShape(row[j], "number", `${path}[${i}][${j}]`, errors);
+    }
+    return;
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
     errors.push(`${path}: expected a mapping`);
     return;
   }
@@ -199,7 +251,7 @@ function checkShape(
 
 /**
  * Validate the parsed YAML against the expected {@link Config} shape.
- * Throws (listing every missing or mistyped path) rather than letting a
+ * Throws (listing every missing, mistyped or invalid path) rather than letting a
  * malformed `config.yaml` surface as a confusing failure at some use-site.
  */
 export function validateConfig(value: unknown): Config {

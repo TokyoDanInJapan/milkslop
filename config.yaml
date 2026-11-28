@@ -30,6 +30,11 @@ tunables:
   # Warp mesh density (nMeshSize; original default 48×36, milkdropfs.cpp:952)
   meshGridX: 48 # nGridX
   meshGridY: 36 # nGridY
+  # Internal render resolution budget, in pixels (width × height). The canvas is
+  # still presented at full size: above this the preset renders smaller and is
+  # scaled up. Each renderer holds several float targets this size, so it bounds
+  # GPU memory on 4K / high-DPI displays. Default 2560×1440.
+  maxRenderPixels: 3686400
 
 constants:
   eel:

@@ -5,6 +5,7 @@
  */
 
 import type { TranspileResult } from "./transpile.ts";
+import { NOISE_SPECS } from "../render/NoiseTextures.ts";
 
 // Samplers always available to a preset shader. fc/fw/pc/pw are filter/wrap
 // variants of the main texture. They share the main texture but get their own
@@ -23,14 +24,9 @@ export const STD_SAMPLERS = [
 ];
 
 /** The built-in noise samplers (their textures come from {@link NoiseTextures}). */
-export const NOISE_SAMPLERS = [
-  "sampler_noise_lq",
-  "sampler_noise_mq",
-  "sampler_noise_hq",
-  "sampler_noise_lq_lite",
-  "sampler_noisevol_lq",
-  "sampler_noisevol_hq",
-];
+export const NOISE_SAMPLERS: readonly string[] = NOISE_SPECS.map(
+  (n) => n.sampler,
+);
 
 /** Every engine-provided sampler - anything else is a user (image) texture. */
 export const BUILTIN_SAMPLERS = new Set([...STD_SAMPLERS, ...NOISE_SAMPLERS]);
@@ -89,12 +85,7 @@ uniform float q17,q18,q19,q20,q21,q22,q23,q24,q25,q26,q27,q28,q29,q30,q31,q32;
 uniform vec4 _qa, _qb, _qc, _qd, _qe, _qf, _qg, _qh;
 
 // noise texture size uniforms (xy=size, zw=1/size)
-uniform vec4 texsize_noise_lq;
-uniform vec4 texsize_noise_mq;
-uniform vec4 texsize_noise_hq;
-uniform vec4 texsize_noise_lq_lite;
-uniform vec4 texsize_noisevol_lq;
-uniform vec4 texsize_noisevol_hq;
+${NOISE_SPECS.map((n) => `uniform vec4 ${n.texsize};`).join("\n")}
 
 // --- helper functions ---
 float saturate(float x){ return clamp(x,0.0,1.0); }
@@ -190,6 +181,9 @@ vec3 tex2D(sampler2D s, vec4 uv){ return texture(s, uv.xy).rgb; }
 // float UV overload: HLSL D3D9 broadcasts a scalar to float2 for tex2D.
 vec3 tex2D(sampler2D s, float u){ return texture(s, vec2(u, u)).rgb; }
 vec4 tex3D(sampler3D s, vec3 uvw){ return texture(s, uvw); }
+// tex2Dlod / tex2Dbias: HLSL packs coords (xy) and lod/bias (w) in one float4
+vec4 _tex2Dlod(sampler2D s, vec4 t){ return textureLod(s, t.xy, t.w); }
+vec4 _tex2Dbias(sampler2D s, vec4 t){ return texture(s, t.xy, t.w); }
 
 // Common HLSL maths constants
 const float M_PI       = 3.14159265358979323846;

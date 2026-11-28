@@ -1,11 +1,14 @@
 /**
- * Check all preset shaders compile in WebGL2 (via ANGLE in headless Chrome).
- * Outputs failure count + first N error lines for each failing shader.
+ * Check all preset shaders compile AND link in WebGL2 (via ANGLE in headless
+ * Chrome), against the same vertex shaders the app links them with. Outputs
+ * the failure count + first error line for each failing shader, and exits
+ * non-zero if any shader fails.
  *
  * Usage: node scripts/check-shaders.mjs [presets-dir]
- * (default: test/presets if present, else the committed test/presets-gen)
+ * With no argument it checks the bundled presets (src/presets) plus the corpus
+ * (test/presets if present, else the committed test/presets-gen).
  */
-import { chromium } from "playwright";
+import { launchBrowser } from "./browser.mjs";
 import { readFileSync, readdirSync } from "fs";
 import { resolve, dirname } from "path";
 import { fileURLToPath } from "url";
@@ -27,12 +30,19 @@ const { buildFragmentShader } = await import(
   `${root}/src/shader/environment.ts`
 );
 
-const presetsDir = resolvePresetsDir(root, process.argv[2]);
-const presetFiles = readdirSync(presetsDir).filter((f) => f.endsWith(".milk"));
+const { vertexShaderFor } = await import(`${root}/src/shader/PresetShaders.ts`);
+
+const dirs = [resolvePresetsDir(root, process.argv[2])];
+if (!process.argv[2]) dirs.unshift(`${root}/src/presets`);
+const presetFiles = dirs.flatMap((dir) =>
+  readdirSync(dir)
+    .filter((f) => f.endsWith(".milk"))
+    .map((f) => ({ f, path: `${dir}/${f}` })),
+);
 
 const shaders = [];
-for (const f of presetFiles) {
-  const src = readFileSync(`${presetsDir}/${f}`, "utf8");
+for (const { f, path } of presetFiles) {
+  const src = readFileSync(path, "utf8");
   const p = parseMilk(src);
   for (const [kind, code] of [
     ["warp", p.warpShader],
@@ -42,7 +52,7 @@ for (const f of presetFiles) {
     try {
       const r = transpile(code);
       const glsl = buildFragmentShader(r, kind);
-      shaders.push({ id: `${f}:${kind}`, glsl });
+      shaders.push({ id: `${f}:${kind}`, kind, glsl });
     } catch (e) {
       shaders.push({ id: `${f}:${kind}`, error: String(e) });
     }
@@ -51,53 +61,68 @@ for (const f of presetFiles) {
 
 console.log(`Transpiled ${shaders.length} shaders. Launching browser…`);
 
-const browser = await chromium.launch({
-  channel: "chrome",
-  args: [
-    "--use-gl=angle",
-    "--use-angle=swiftshader",
-    "--ignore-gpu-blocklist",
-    "--enable-unsafe-swiftshader",
-  ],
-});
+const browser = await launchBrowser();
 const page = await browser.newPage();
 
 // Inject a minimal HTML page with a WebGL2 canvas
 await page.setContent(`<canvas id="c"></canvas>`);
 
-const results = await page.evaluate((shaders) => {
-  const canvas = document.getElementById("c");
-  const gl = canvas.getContext("webgl2");
-  if (!gl) return [{ id: "SETUP", error: "WebGL2 unavailable" }];
+const vertexShaders = {
+  warp: vertexShaderFor("warp"),
+  comp: vertexShaderFor("comp"),
+};
 
-  // Minimal vertex shader
-  const VS_SRC = `#version 300 es
-precision highp float;
-in vec2 aPos;
-out vec2 vUv;
-void main(){ vUv = aPos*0.5+0.5; gl_Position = vec4(aPos,0,1); }`;
+const results = await page.evaluate(
+  ({ shaders, vertexShaders }) => {
+    const canvas = document.getElementById("c");
+    const gl = canvas.getContext("webgl2");
+    if (!gl) return [{ id: "SETUP", error: "WebGL2 unavailable" }];
 
-  const vs = gl.createShader(gl.VERTEX_SHADER);
-  gl.shaderSource(vs, VS_SRC);
-  gl.compileShader(vs);
-
-  const out = [];
-  for (const { id, glsl, error } of shaders) {
-    if (error) {
-      out.push({ id, error });
-      continue;
+    const out = [];
+    const vs = {};
+    for (const [kind, src] of Object.entries(vertexShaders)) {
+      const sh = gl.createShader(gl.VERTEX_SHADER);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS))
+        out.push({
+          id: `SETUP:${kind} vertex shader`,
+          error: gl.getShaderInfoLog(sh) || "compile failed",
+        });
+      vs[kind] = sh;
     }
-    const fs = gl.createShader(gl.FRAGMENT_SHADER);
-    gl.shaderSource(fs, glsl);
-    gl.compileShader(fs);
-    if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) {
-      const log = gl.getShaderInfoLog(fs) || "";
-      out.push({ id, error: log.substring(0, 400) });
+    if (out.length) return out;
+
+    for (const { id, kind, glsl, error } of shaders) {
+      if (error) {
+        out.push({ id, error });
+        continue;
+      }
+      const fs = gl.createShader(gl.FRAGMENT_SHADER);
+      gl.shaderSource(fs, glsl);
+      gl.compileShader(fs);
+      if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) {
+        const log = gl.getShaderInfoLog(fs) || "";
+        out.push({ id, error: log.substring(0, 400) });
+      } else {
+        // a shader can compile yet fail to link (for example, a varying the
+        // vertex shader does not provide), so link it as the app would
+        const prog = gl.createProgram();
+        gl.attachShader(prog, vs[kind]);
+        gl.attachShader(prog, fs);
+        gl.linkProgram(prog);
+        if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+          const log = gl.getProgramInfoLog(prog) || "";
+          out.push({ id, error: `LINK ERROR: ${log.substring(0, 400)}` });
+        }
+        gl.deleteProgram(prog);
+      }
+      gl.deleteShader(fs);
     }
-    gl.deleteShader(fs);
-  }
-  return out;
-}, shaders);
+    return out;
+  },
+  { shaders, vertexShaders },
+);
 
 await browser.close();
 
@@ -121,3 +146,5 @@ for (const { error, ids } of Object.values(byError).sort(
   console.log(`\n[${ids.length}x] ${firstLine.trim().substring(0, 100)}`);
   ids.slice(0, 2).forEach((id) => console.log(`  ${id}`));
 }
+
+process.exit(failures.length ? 1 : 0);

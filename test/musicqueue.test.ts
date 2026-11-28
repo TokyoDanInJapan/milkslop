@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { AudioEngine } from "../src/audio/AudioEngine.ts";
 import { MusicQueue, type MusicQueueHost } from "../src/app/MusicQueue.ts";
 
 /** Minimal stand-in for the HTMLAudioElement a queue drives. */
@@ -162,6 +163,13 @@ describe("MusicQueue ordering", () => {
     expect(h.queue.currentIndex).toBe(-1);
     expect(h.events).toContain("empty");
     expect(h.elements[0]!.paused).toBe(true);
+    // the play button must be told playback stopped, before the queue empties
+    expect(h.events.lastIndexOf("playing:false")).toBeGreaterThan(
+      h.events.lastIndexOf("playing:true"),
+    );
+    expect(h.events.indexOf("empty")).toBeGreaterThan(
+      h.events.lastIndexOf("playing:false"),
+    );
   });
 
   it("ignores out-of-range remove and playAt", async () => {
@@ -275,5 +283,269 @@ describe("MusicQueue playback", () => {
     h.elements[0]!.currentTime = 12;
     expect(h.queue.currentTime).toBe(12);
     expect(h.queue.duration).toBe(100);
+  });
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: Error) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function pendingHarness() {
+  const h = harness();
+  const requests: ReturnType<typeof deferred<HTMLAudioElement>>[] = [];
+  h.host.open = () => {
+    const request = deferred<HTMLAudioElement>();
+    requests.push(request);
+    return request.promise;
+  };
+  const resolve = (index: number) => {
+    const el = new FakeAudio();
+    el.src = `blob:${index}`;
+    requests[index]!.resolve(el as unknown as HTMLAudioElement);
+    return el;
+  };
+  return { ...h, requests, resolve };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe("MusicQueue asynchronous playback", () => {
+  it.each([true, false])(
+    "releases superseded opens (newest first: %s)",
+    async (newestFirst) => {
+      const revoke = vi.spyOn(URL, "revokeObjectURL");
+      const h = pendingHarness();
+      h.queue.add([file("a"), file("b")]);
+      const latest = h.queue.playAt(1);
+      let stale: FakeAudio;
+      let current: FakeAudio;
+      if (newestFirst) {
+        current = h.resolve(1);
+        await latest;
+        stale = h.resolve(0);
+      } else {
+        stale = h.resolve(0);
+        await h.settle();
+        current = h.resolve(1);
+      }
+      await h.settle();
+      expect(stale.paused).toBe(true);
+      expect(stale.onended).toBeNull();
+      expect(revoke).toHaveBeenCalledWith(stale.src);
+      expect(current.paused).toBe(false);
+      expect(h.events.filter((e) => e.startsWith("track:"))).toEqual([
+        "track:b",
+      ]);
+      h.queue.togglePlayPause();
+      expect(current.paused).toBe(true);
+      expect(h.queue.currentIndex).toBe(1);
+    },
+  );
+
+  it("ignores a superseded rejection", async () => {
+    const h = pendingHarness();
+    h.queue.add([file("a"), file("b")]);
+    const latest = h.queue.playAt(1);
+    h.resolve(1);
+    await latest;
+    const events = [...h.events];
+    h.requests[0]!.reject(new Error("stale failure"));
+    await h.settle();
+    expect(h.events).toEqual(events);
+  });
+
+  it("releases the outgoing track even when its replacement fails", async () => {
+    const revoke = vi.spyOn(URL, "revokeObjectURL");
+    const h = harness({ failOn: "bad" });
+    h.queue.add([file("a"), file("bad")]);
+    await h.settle();
+    const old = h.elements[0]!;
+    await h.queue.playAt(1);
+    expect(old.paused).toBe(true);
+    expect(revoke).toHaveBeenCalledWith(old.src);
+    expect(h.queue.duration).toBe(0);
+    expect(h.events).toContain("error:boom");
+    h.queue.togglePlayPause();
+    await h.settle();
+    expect(old.playCount).toBe(0);
+    expect(h.opened).toEqual(["a", "bad", "bad"]);
+  });
+
+  it("clears the last loaded element so it cannot be resumed", async () => {
+    const revoke = vi.spyOn(URL, "revokeObjectURL");
+    const h = harness();
+    h.queue.add([file("a")]);
+    await h.settle();
+    h.elements[0]!.currentTime = 30;
+    h.queue.remove(0);
+    h.queue.togglePlayPause();
+    expect(h.elements[0]!.playCount).toBe(0);
+    expect(h.queue.currentTime).toBe(0);
+    expect(h.queue.duration).toBe(0);
+    expect(revoke).toHaveBeenCalledWith(h.elements[0]!.src);
+  });
+
+  it("releases an open that resolves after the queue was emptied", async () => {
+    const revoke = vi.spyOn(URL, "revokeObjectURL");
+    const h = pendingHarness();
+    h.queue.add([file("a")]);
+    h.queue.remove(0);
+    const events = [...h.events];
+    const stale = h.resolve(0);
+    await h.settle();
+    h.queue.togglePlayPause();
+    expect(stale.paused).toBe(true);
+    expect(stale.playCount).toBe(0);
+    expect(revoke).toHaveBeenCalledWith(stale.src);
+    expect(h.queue.duration).toBe(0);
+    expect(h.events).toEqual(events);
+  });
+
+  it("keeps the replacement when the removed loading track resolves later", async () => {
+    const h = pendingHarness();
+    h.queue.add([file("a"), file("b")]);
+    h.queue.remove(0);
+    const current = h.resolve(1);
+    await h.settle();
+    const stale = h.resolve(0);
+    await h.settle();
+    expect(stale.paused).toBe(true);
+    expect(current.paused).toBe(false);
+    expect(h.queue.names).toEqual(["b"]);
+    expect(h.queue.currentIndex).toBe(0);
+    expect(h.events).not.toContain("track:a");
+  });
+});
+
+function engineHarness() {
+  const elements: FakeAudio[] = [];
+  const sources: {
+    connect: ReturnType<typeof vi.fn>;
+    disconnect: ReturnType<typeof vi.fn>;
+  }[] = [];
+  const resume = vi.fn<() => Promise<void>>().mockResolvedValue();
+  vi.stubGlobal(
+    "Audio",
+    class extends FakeAudio {
+      constructor() {
+        super();
+        this.paused = true;
+        elements.push(this);
+      }
+    },
+  );
+  vi.stubGlobal(
+    "AudioContext",
+    class {
+      state = "suspended";
+      destination = {};
+      resume = resume;
+      createChannelSplitter() {
+        return { connect: vi.fn() };
+      }
+      createAnalyser() {
+        return {};
+      }
+      createGain() {
+        return { connect: vi.fn(), gain: { value: 1 } };
+      }
+      createMediaElementSource() {
+        const source = { connect: vi.fn(), disconnect: vi.fn() };
+        sources.push(source);
+        return source;
+      }
+    },
+  );
+  vi.spyOn(URL, "createObjectURL").mockImplementation(
+    () => `blob:${elements.length}`,
+  );
+  const revoke = vi.spyOn(URL, "revokeObjectURL");
+  return { engine: new AudioEngine(), elements, sources, resume, revoke };
+}
+
+describe("AudioEngine asynchronous playback", () => {
+  it("releases the URL and source when connecting the audio graph fails", async () => {
+    const h = engineHarness();
+    const source = {
+      connect: vi.fn(() => {
+        throw new Error("connection failed");
+      }),
+      disconnect: vi.fn(),
+    };
+    vi.spyOn(h.engine.ctx, "createMediaElementSource").mockReturnValueOnce(
+      source as unknown as MediaElementAudioSourceNode,
+    );
+    await expect(h.engine.connectAudioFile(file("bad"))).rejects.toThrow(
+      "connection failed",
+    );
+    expect(h.revoke).toHaveBeenCalledWith("blob:1");
+    expect(h.elements[0]!.paused).toBe(true);
+    expect(source.disconnect).toHaveBeenCalled();
+  });
+
+  it.each(["resume", "play"])(
+    "releases the URL when %s fails",
+    async (stage) => {
+      const h = engineHarness();
+      if (stage === "resume")
+        h.resume.mockRejectedValueOnce(new Error("failed"));
+      else
+        vi.spyOn(FakeAudio.prototype, "play").mockRejectedValueOnce(
+          new Error("failed"),
+        );
+      await expect(h.engine.connectAudioFile(file("bad"))).rejects.toThrow(
+        "failed",
+      );
+      expect(h.elements[0]!.paused).toBe(true);
+      expect(h.revoke).toHaveBeenCalledWith("blob:1");
+      expect(h.sources[0]!.disconnect).toHaveBeenCalled();
+    },
+  );
+
+  it("does not play a superseded file after resume completes", async () => {
+    const h = engineHarness();
+    const resume = deferred<void>();
+    h.resume.mockReturnValueOnce(resume.promise);
+    const stale = h.engine.connectAudioFile(file("a"));
+    const rejected = expect(stale).rejects.toThrow("superseded");
+    await h.engine.connectAudioFile(file("b"));
+    expect(h.elements[0]!.paused).toBe(true);
+    expect(h.revoke).toHaveBeenCalledWith("blob:1");
+    resume.resolve();
+    await rejected;
+    expect(h.elements[0]!.playCount).toBe(0);
+    expect(h.elements[1]!.paused).toBe(false);
+    expect(h.sources[1]!.disconnect).not.toHaveBeenCalled();
+  });
+
+  it("pauses a superseded play that finishes after its replacement", async () => {
+    const h = engineHarness();
+    const play = deferred<void>();
+    vi.spyOn(FakeAudio.prototype, "play").mockImplementationOnce(
+      async function (this: FakeAudio) {
+        await play.promise;
+        this.paused = false;
+      },
+    );
+    const stale = h.engine.connectAudioFile(file("a"));
+    const rejected = expect(stale).rejects.toThrow("superseded");
+    await Promise.resolve();
+    await Promise.resolve();
+    await h.engine.connectAudioFile(file("b"));
+    play.resolve();
+    await rejected;
+    expect(h.elements[0]!.paused).toBe(true);
+    expect(h.elements[1]!.paused).toBe(false);
+    expect(h.revoke).toHaveBeenCalledWith("blob:1");
+    expect(h.sources[1]!.disconnect).not.toHaveBeenCalled();
   });
 });

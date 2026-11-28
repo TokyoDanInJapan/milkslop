@@ -5,10 +5,11 @@
  */
 
 import { ColourBatch, FLOATS_PER_VERT } from "./ColourBatch.ts";
-import { applyThickPass, THICK_PASSES } from "./thickLines.ts";
+import { THICK_PASSES, thickPassOffset } from "./thickLines.ts";
 import type { Aspect } from "./warp.ts";
 import type {
   CompiledPreset,
+  Inputs,
   WaveBaseProps,
 } from "../preset/CompiledPreset.ts";
 import { constants } from "../config.ts";
@@ -40,7 +41,7 @@ export class CustomWaves {
    *
    * @param preset - Compiled preset supplying the per-frame/per-point code.
    * @param mainQ - The main per-frame q-variable values (q1..q32).
-   * @param inputs - Named runtime inputs (time, bass, and so on) for the EEL code.
+   * @param inputs - Host inputs (time, bass, and so on) for the EEL code.
    * @param audio - Per-channel waveform and spectrum sample data.
    * @param waveScale - Global waveform amplitude scale (the preset's `wave_scale`).
    * @param aspect - Aspect-ratio correction factors for the output.
@@ -50,7 +51,7 @@ export class CustomWaves {
   render(
     preset: CompiledPreset,
     mainQ: Float64Array,
-    inputs: Record<string, number>,
+    inputs: Inputs,
     audio: ChannelAudio,
     waveScale: number,
     aspect: Aspect,
@@ -100,11 +101,26 @@ export class CustomWaves {
         ? WebGL2RenderingContext.POINTS
         : WebGL2RenderingContext.LINE_STRIP;
       const ptSize = (texSizeX >= 1024 ? 2 : 1) + (base.thick ? 1 : 0);
+      // upload once; each thick pass is the same geometry nudged in the
+      // vertex shader by the pass's cumulative offset
+      this.batch.upload(count);
       for (let it = 0; it < its; it++) {
-        applyThickPass(out, count, FLOATS_PER_VERT, it, xInc, yInc);
-        this.batch.draw(mode, count, base.additive, ptSize);
+        const off = thickPassOffset(it);
+        this.batch.drawUploaded(
+          mode,
+          count,
+          base.additive,
+          ptSize,
+          off[0] * xInc,
+          off[1] * yInc,
+        );
       }
     }
+  }
+
+  /** Delete the GL resources. */
+  dispose(): void {
+    this.batch.dispose();
   }
 
   private sampleAndSmooth(

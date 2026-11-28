@@ -8,15 +8,7 @@
  * draw). Echo blends the main image with a zoomed/oriented copy.
  */
 
-import { createFullscreenQuad, linkProgram } from "./gl.ts";
-
-const VS = /* glsl */ `#version 300 es
-layout(location=0) in vec2 aPos;
-out vec2 vUv;
-void main() {
-  vUv = aPos * 0.5 + 0.5;
-  gl_Position = vec4(aPos, 0.0, 1.0);
-}`;
+import { bindTexture2D, FULLSCREEN_VS, FullscreenQuad, Program } from "./gl.ts";
 
 const FS = /* glsl */ `#version 300 es
 precision highp float;
@@ -69,49 +61,38 @@ export interface CompositeParams {
 /** The no-shader composite pass (gamma, video echo, colour filters). */
 export class Composite {
   private gl: WebGL2RenderingContext;
-  private prog: WebGLProgram;
-  private vao: WebGLVertexArrayObject;
-  private u: Record<string, WebGLUniformLocation | null>;
+  private prog: Program;
+  private quad: FullscreenQuad;
 
   /** Compile the composite shader and set up its GL resources. */
   constructor(gl: WebGL2RenderingContext) {
     this.gl = gl;
-    this.prog = linkProgram(gl, VS, FS);
-    this.vao = createFullscreenQuad(gl);
-    this.u = {};
-    for (const name of [
-      "uTex",
-      "uGamma",
-      "uEchoZoom",
-      "uEchoAlpha",
-      "uEchoOrient",
-      "uBrighten",
-      "uDarken",
-      "uSolarize",
-      "uInvert",
-    ]) {
-      this.u[name] = gl.getUniformLocation(this.prog, name);
-    }
+    this.prog = Program.link(gl, FULLSCREEN_VS, FS);
+    this.quad = new FullscreenQuad(gl);
   }
 
-  /** Draw `tex` to the currently-bound framebuffer (the screen). */
+  /** Composite `tex` into the bound framebuffer using the no-shader path. */
   render(tex: WebGLTexture, p: CompositeParams): void {
     const gl = this.gl;
-    gl.useProgram(this.prog);
-    gl.bindVertexArray(this.vao);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.uniform1i(this.u.uTex!, 0);
-    gl.uniform1f(this.u.uGamma!, p.gamma);
-    gl.uniform1f(this.u.uEchoZoom!, p.echoZoom || 1);
-    gl.uniform1f(this.u.uEchoAlpha!, p.echoAlpha);
-    gl.uniform1i(this.u.uEchoOrient!, p.echoOrient & 3);
-    gl.uniform1i(this.u.uBrighten!, p.brighten ? 1 : 0);
-    gl.uniform1i(this.u.uDarken!, p.darken ? 1 : 0);
-    gl.uniform1i(this.u.uSolarize!, p.solarize ? 1 : 0);
-    gl.uniform1i(this.u.uInvert!, p.invert ? 1 : 0);
+    const u = this.prog.loc;
+    this.prog.use();
+    bindTexture2D(gl, 0, tex);
+    gl.uniform1i(u("uTex"), 0);
+    gl.uniform1f(u("uGamma"), p.gamma);
+    gl.uniform1f(u("uEchoZoom"), p.echoZoom || 1);
+    gl.uniform1f(u("uEchoAlpha"), p.echoAlpha);
+    gl.uniform1i(u("uEchoOrient"), p.echoOrient & 3);
+    gl.uniform1i(u("uBrighten"), p.brighten ? 1 : 0);
+    gl.uniform1i(u("uDarken"), p.darken ? 1 : 0);
+    gl.uniform1i(u("uSolarize"), p.solarize ? 1 : 0);
+    gl.uniform1i(u("uInvert"), p.invert ? 1 : 0);
     gl.disable(gl.BLEND);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-    gl.bindVertexArray(null);
+    this.quad.draw();
+  }
+
+  /** Delete the pass's GL resources. */
+  dispose(): void {
+    this.prog.dispose();
+    this.quad.dispose();
   }
 }

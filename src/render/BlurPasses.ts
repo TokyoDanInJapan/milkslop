@@ -15,7 +15,7 @@
  * (milkdropfs.cpp:1740: factor `(1-ed) + ed·saturate(5·distToEdge)`).
  */
 
-import { createFullscreenQuad, linkProgram } from "./gl.ts";
+import { bindTexture2D, FULLSCREEN_VS, FullscreenQuad, Program } from "./gl.ts";
 import { RenderTarget } from "./RenderTarget.ts";
 import { constants } from "../config.ts";
 
@@ -54,11 +54,6 @@ export function safeBlurMinMax(p: BlurParams): {
   return { mins, maxs };
 }
 
-const VS = /* glsl */ `#version 300 es
-layout(location=0) in vec2 aPos;
-out vec2 vUv;
-void main() { vUv = aPos*0.5+0.5; gl_Position = vec4(aPos,0.0,1.0); }`;
-
 /** Format a number as a GLSL float literal (always with a decimal point). */
 function glslFloat(n: number): string {
   return Number.isInteger(n) ? n.toFixed(1) : String(n);
@@ -96,99 +91,160 @@ void main() {
   fragColor = vec4(c, 1.0);
 }`;
 
-/** The three-level separable blur chain feeding `GetBlur1/2/3`. */
+/** Number of blur levels (`blur1`..`blur3`). */
+export const BLUR_LEVELS = 3;
+
+/** One blur level: its output plus the temp for the horizontal pass. */
+interface BlurLevel {
+  out: RenderTarget;
+  tmp: RenderTarget;
+}
+
+/**
+ * The three-level separable blur chain feeding `GetBlur1/2/3`.
+ *
+ * @remarks
+ * Each level costs two fullscreen 15-tap passes and two render targets, and
+ * most presets sample none or only the first. Levels are therefore allocated
+ * and generated on demand: {@link BlurPasses.generate} takes how many levels
+ * the active shaders actually sample (the original likewise only computes the
+ * blur textures its shaders reference).
+ */
 export class BlurPasses {
   private gl: WebGL2RenderingContext;
-  private prog: WebGLProgram;
-  private vao: WebGLVertexArrayObject;
-  private uSrc: WebGLUniformLocation | null;
-  private uDir: WebGLUniformLocation | null;
-  private uClamp: WebGLUniformLocation | null;
-  private uEdge: WebGLUniformLocation | null;
+  private prog: Program;
+  private quad: FullscreenQuad;
+  private baseW: number;
+  private baseH: number;
+  // levels[i] is null until something first needs blur level i+1
+  private levels: (BlurLevel | null)[] = [null, null, null];
+  private fallback: WebGLTexture;
 
-  /** The blur1/2/3 output targets (downsampled /2, /4, /8). */
-  readonly levels: RenderTarget[];
-  // per-level temp for the horizontal pass
-  private temps: RenderTarget[];
-
-  /** Allocate the three blur levels (and their temps) from a base size. */
-  constructor(gl: WebGL2RenderingContext, baseW: number, baseH: number) {
+  /**
+   * Prepare the blur shader. No level targets are allocated until needed.
+   *
+   * @param gl - The WebGL2 context.
+   * @param baseW - Width of the image being blurred, in pixels.
+   * @param baseH - Height of the image being blurred, in pixels.
+   * @param fallback - Texture reported by {@link BlurPasses.texture} for a
+   *   level that was never allocated (nothing samples it, so any valid texture
+   *   will do).
+   */
+  constructor(
+    gl: WebGL2RenderingContext,
+    baseW: number,
+    baseH: number,
+    fallback: WebGLTexture,
+  ) {
     this.gl = gl;
-    this.prog = linkProgram(gl, VS, FS);
-    this.vao = createFullscreenQuad(gl);
-    this.uSrc = gl.getUniformLocation(this.prog, "uSrc");
-    this.uDir = gl.getUniformLocation(this.prog, "uDir");
-    this.uClamp = gl.getUniformLocation(this.prog, "uClamp");
-    this.uEdge = gl.getUniformLocation(this.prog, "uEdge");
-    this.levels = [];
-    this.temps = [];
-    for (let i = 0; i < 3; i++) {
+    this.baseW = baseW;
+    this.baseH = baseH;
+    this.fallback = fallback;
+    this.prog = Program.link(gl, FULLSCREEN_VS, FS);
+    this.quad = new FullscreenQuad(gl);
+  }
+
+  /**
+   * The texture for blur level `level` (1..3), allocated or not.
+   *
+   * @param level - Blur level, 1-based (`blur1` is 1).
+   * @returns The level's output, or the fallback texture if it has never been
+   *   needed.
+   */
+  texture(level: number): WebGLTexture {
+    return this.levels[level - 1]?.out.tex ?? this.fallback;
+  }
+
+  /**
+   * Make sure levels `1..count` have targets, cleared to black when first
+   * created (a warp shader samples the previous frame's blur before the first
+   * {@link BlurPasses.generate} of a new preset).
+   *
+   * @param count - Highest blur level that will be sampled (0..3).
+   */
+  ensure(count: number): void {
+    for (let i = 0; i < Math.min(count, BLUR_LEVELS); i++) {
+      if (this.levels[i]) continue;
       const div = 2 << i; // /2, /4, /8
-      this.levels.push(
-        new RenderTarget(
-          gl,
-          Math.max(1, baseW / div),
-          Math.max(1, baseH / div),
-        ),
-      );
-      this.temps.push(
-        new RenderTarget(
-          gl,
-          Math.max(1, baseW / div),
-          Math.max(1, baseH / div),
-        ),
-      );
+      const w = this.baseW / div;
+      const h = this.baseH / div;
+      const level = {
+        out: new RenderTarget(this.gl, w, h),
+        tmp: new RenderTarget(this.gl, w, h),
+      };
+      level.out.clear();
+      this.levels[i] = level;
     }
   }
 
-  /** Resize all three blur levels (and temps) to a new base size. */
+  /** Resize every allocated level (and its temp) to a new base size. */
   resize(baseW: number, baseH: number): void {
-    for (let i = 0; i < 3; i++) {
+    this.baseW = baseW;
+    this.baseH = baseH;
+    for (let i = 0; i < BLUR_LEVELS; i++) {
+      const level = this.levels[i];
+      if (!level) continue;
       const div = 2 << i;
-      this.levels[i]!.resize(
-        Math.max(1, baseW / div),
-        Math.max(1, baseH / div),
-      );
-      this.temps[i]!.resize(Math.max(1, baseW / div), Math.max(1, baseH / div));
+      level.out.resize(baseW / div, baseH / div);
+      level.tmp.resize(baseW / div, baseH / div);
     }
   }
 
-  /** Generate blur1/2/3 from `source` (the warped feedback texture). */
-  generate(source: WebGLTexture, params?: BlurParams): void {
+  /**
+   * Generate blur levels `1..count` from `source` (the warped feedback
+   * texture). Does nothing when `count` is 0.
+   *
+   * @param source - The image to blur.
+   * @param count - Highest blur level the active shaders sample (0..3).
+   * @param params - Per-level ranges and edge darkening. Omit for the neutral
+   *   `[0, 1]` range with no darkening.
+   */
+  generate(source: WebGLTexture, count: number, params?: BlurParams): void {
+    if (count <= 0) return;
+    this.ensure(count);
     const gl = this.gl;
+    const u = this.prog.loc;
     const safe = params
       ? safeBlurMinMax(params)
       : { mins: [0, 0, 0], maxs: [1, 1, 1] };
     const ed = params?.edgeDarken ?? 0;
-    gl.useProgram(this.prog);
-    gl.bindVertexArray(this.vao);
+    this.prog.use();
     gl.disable(gl.BLEND);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.uniform1i(this.uSrc, 0);
+    gl.uniform1i(u("uSrc"), 0);
 
     let src = source;
-    for (let i = 0; i < 3; i++) {
-      const lvl = this.levels[i]!;
-      const tmp = this.temps[i]!;
+    for (let i = 0; i < Math.min(count, BLUR_LEVELS); i++) {
+      const lvl = this.levels[i]!.out;
+      const tmp = this.levels[i]!.tmp;
       // horizontal: src → tmp (no clamp/edge mid-level)
       tmp.bind();
-      gl.bindTexture(gl.TEXTURE_2D, src);
-      gl.uniform2f(this.uDir, 1 / lvl.width, 0);
-      gl.uniform2f(this.uClamp, -1e6, 1e6);
-      gl.uniform2f(this.uEdge, 1, 0);
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      bindTexture2D(gl, 0, src);
+      gl.uniform2f(u("uDir"), 1 / lvl.width, 0);
+      gl.uniform2f(u("uClamp"), -1e6, 1e6);
+      gl.uniform2f(u("uEdge"), 1, 0);
+      this.quad.draw();
       // vertical: tmp → lvl, with the level's range clamp. Edge darken is
       // applied on level 1 only (milkdropfs.cpp:1740 - repeating it would
       // paint black bands into the heavier levels)
       lvl.bind();
-      gl.bindTexture(gl.TEXTURE_2D, tmp.tex);
-      gl.uniform2f(this.uDir, 0, 1 / lvl.height);
-      gl.uniform2f(this.uClamp, safe.mins[i]!, safe.maxs[i]!);
-      if (i === 0) gl.uniform2f(this.uEdge, 1 - ed, ed);
-      else gl.uniform2f(this.uEdge, 1, 0);
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      bindTexture2D(gl, 0, tmp.tex);
+      gl.uniform2f(u("uDir"), 0, 1 / lvl.height);
+      gl.uniform2f(u("uClamp"), safe.mins[i]!, safe.maxs[i]!);
+      if (i === 0) gl.uniform2f(u("uEdge"), 1 - ed, ed);
+      else gl.uniform2f(u("uEdge"), 1, 0);
+      this.quad.draw();
       src = lvl.tex; // next level blurs the previous
     }
-    gl.bindVertexArray(null);
+  }
+
+  /** Delete the shader and every allocated level. */
+  dispose(): void {
+    this.prog.dispose();
+    this.quad.dispose();
+    for (const level of this.levels) {
+      level?.out.dispose();
+      level?.tmp.dispose();
+    }
+    this.levels = [null, null, null];
   }
 }
